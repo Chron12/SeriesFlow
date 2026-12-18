@@ -5,6 +5,7 @@ import os
 import time
 import logging
 import json
+import copy
 import sonarr_utils
 from flask import current_app
 from datetime import datetime
@@ -15,6 +16,7 @@ from logging.handlers import RotatingFileHandler
 import http_client
 import episeerr_utils
 from episeerr_utils import EPISEERR_DEFAULT_TAG_ID, EPISEERR_SELECT_TAG_ID
+from config_io import atomic_write_json, locked
 
 app = Flask(__name__)
 
@@ -405,6 +407,29 @@ cleanup_logger = setup_cleanup_logging()
 # ============================================================================
 
 
+def _default_config():
+    """Default configuration used when config.json does not exist."""
+    return {
+        'rules': {
+            'default': {
+                'get_type': 'episodes',
+                'get_count': 1,
+                'keep_type': 'episodes',
+                'keep_count': 1,
+                'action_option': 'search',
+                'monitor_watched': False,
+                'keep_season_premieres': False,
+                'grace_watched': None,
+                'grace_unwatched': None,
+                'dormant_days': None,
+                'series': {},
+                'dry_run': False
+            }
+        },
+        'default_rule': 'default'
+    }
+
+
 def load_config():
     """Load configuration with simplified migration and caching."""
     global _config_cache, _config_cache_time
@@ -412,7 +437,9 @@ def load_config():
 
     # Return cached config if still valid
     if _config_cache is not None and (current_time - _config_cache_time) < CONFIG_CACHE_TTL:
-        return _config_cache
+        # Hand out a copy: callers mutate what they get and must never
+        # change the cached dict in place
+        return copy.deepcopy(_config_cache)
 
     try:
         with open(config_path, 'r') as file:
@@ -421,46 +448,55 @@ def load_config():
             config['rules'] = {}
         _config_cache = config
         _config_cache_time = current_time
-        return config
+        return copy.deepcopy(config)
     except FileNotFoundError:
-        default_config = {
-            'rules': {
-                'default': {
-                    'get_type': 'episodes',
-                    'get_count': 1,
-                    'keep_type': 'episodes',
-                    'keep_count': 1,
-                    'action_option': 'search',
-                    'monitor_watched': False,
-                    'keep_season_premieres': False,
-                    'grace_watched': None,
-                    'grace_unwatched': None,
-                    'dormant_days': None,
-                    'series': {},
-                    'dry_run': False
-                }
-            },
-            'default_rule': 'default'
-        }
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        default_config = _default_config()
         save_config(default_config)
-        return default_config
+        return copy.deepcopy(default_config)
 
 
 def save_config(config):
-    """Save configuration to JSON file."""
+    """Save configuration to JSON file (atomic write under exclusive lock)."""
     global _config_cache, _config_cache_time
     try:
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        with open(config_path, 'w') as file:
-            json.dump(config, file, indent=4)
+        with locked(config_path):
+            atomic_write_json(config_path, config)
         app.logger.debug("Config saved successfully")
-        # Update cache with saved config
-        _config_cache = config
-        _config_cache_time = time.time()
+        # Invalidate the cache: another process may have written fresher
+        # data, so a stale cached dict must never be handed out or saved
+        # back over it
+        _config_cache = None
+        _config_cache_time = 0
     except Exception as e:
         app.logger.error(f"Save failed: {str(e)}")
         raise
+
+
+def mutate_config(mutator):
+    """Read-modify-write config.json under an exclusive lock.
+
+    Re-reads config.json fresh inside locked(config_path), applies
+    mutator(config), and saves atomically unless the mutator returns
+    False (e.g. validation failed). Mutating routes must apply their
+    changes here instead of writing back a cached copy wholesale, so
+    concurrent writers (cleanup subprocess, other web workers) cannot
+    have their changes clobbered. Returns the fresh config.
+    """
+    global _config_cache, _config_cache_time
+    with locked(config_path):
+        try:
+            with open(config_path, 'r') as file:
+                config = json.load(file)
+        except FileNotFoundError:
+            config = _default_config()
+        if 'rules' not in config:
+            config['rules'] = {}
+        result = mutator(config)
+        if result is not False:
+            atomic_write_json(config_path, config)
+    _config_cache = None
+    _config_cache_time = 0
+    return config
 
 
 def get_sonarr_series():
@@ -573,15 +609,9 @@ def get_sonarr_stats_api():
 def create_rule():
     """Create a new rule."""
     if request.method == 'POST':
-        config = load_config()
         rule_name = request.form.get('rule_name', '').strip()
         if not rule_name:
             return redirect(url_for('index', message="Rule name is required"))
-        if rule_name in config['rules']:
-            return redirect(
-                url_for(
-                    'index',
-                    message=f"Rule '{rule_name}' already exists"))
 
         # Parse dropdown values
         get_type = request.form.get('get_type', 'episodes')
@@ -607,28 +637,37 @@ def create_rule():
         min_retention_days = None if not min_retention_days else int(
             min_retention_days)
 
-        # Save rule
-        config['rules'][rule_name] = {
-            'get_type': get_type,
-            'get_count': get_count,
-            'keep_type': keep_type,
-            'keep_count': keep_count,
-            'action_option': request.form.get('action_option', 'monitor'),
-            'monitor_watched': 'monitor_watched' in request.form,
-            'keep_season_premieres': 'keep_season_premieres' in request.form,
-            'grace_watched': grace_watched,
-            'grace_unwatched': grace_unwatched,
-            'dormant_days': dormant_days,
-            'min_retention_days': min_retention_days,
-            'series': {},
-            'dry_run': False
-        }
+        state = {}
 
-        # Handle default rule setting
-        if 'set_as_default' in request.form:
-            config['default_rule'] = rule_name
+        def _save_rule(cfg):
+            if rule_name in cfg['rules']:
+                state['message'] = f"Rule '{rule_name}' already exists"
+                return False
 
-        save_config(config)
+            # Save rule
+            cfg['rules'][rule_name] = {
+                'get_type': get_type,
+                'get_count': get_count,
+                'keep_type': keep_type,
+                'keep_count': keep_count,
+                'action_option': request.form.get('action_option', 'monitor'),
+                'monitor_watched': 'monitor_watched' in request.form,
+                'keep_season_premieres': 'keep_season_premieres' in request.form,
+                'grace_watched': grace_watched,
+                'grace_unwatched': grace_unwatched,
+                'dormant_days': dormant_days,
+                'min_retention_days': min_retention_days,
+                'series': {},
+                'dry_run': False
+            }
+
+            # Handle default rule setting
+            if 'set_as_default' in request.form:
+                cfg['default_rule'] = rule_name
+
+        mutate_config(_save_rule)
+        if 'message' in state:
+            return redirect(url_for('index', message=state['message']))
 
         message = f"Rule '{rule_name}' created successfully"
         if 'set_as_default' in request.form:
@@ -643,13 +682,6 @@ def create_rule():
 @app.route('/edit-rule/<rule_name>', methods=['GET', 'POST'])
 def edit_rule(rule_name):
     """Edit an existing rule."""
-    config = load_config()
-    if rule_name not in config['rules']:
-        return redirect(
-            url_for(
-                'index',
-                message=f"Rule '{rule_name}' not found"))
-
     if request.method == 'POST':
         # Parse dropdown values
         get_type = request.form.get('get_type', 'episodes')
@@ -675,35 +707,47 @@ def edit_rule(rule_name):
         min_retention_days = None if not min_retention_days else int(
             min_retention_days)
 
-        # Update rule
-        config['rules'][rule_name].update({
-            'get_type': get_type,
-            'get_count': get_count,
-            'keep_type': keep_type,
-            'keep_count': keep_count,
-            'action_option': request.form.get('action_option', 'monitor'),
-            'monitor_watched': 'monitor_watched' in request.form,
-            'keep_season_premieres': 'keep_season_premieres' in request.form,
-            'grace_watched': grace_watched,
-            'grace_unwatched': grace_unwatched,
-            'dormant_days': dormant_days,
-            'min_retention_days': min_retention_days
-        })
+        state = {}
 
-        # Handle default rule setting
-        if 'set_as_default' in request.form:
-            config['default_rule'] = rule_name
-        elif rule_name == config.get('default_rule') and 'set_as_default' not in request.form:
-            # If this was the default rule but checkbox is unchecked, we need a new default
-            # Set the first available rule as default, or remove default if
-            # this is the only rule
-            other_rules = [r for r in config['rules'].keys() if r != rule_name]
-            if other_rules:
-                config['default_rule'] = other_rules[0]
-            else:
-                config.pop('default_rule', None)
+        def _save_rule(cfg):
+            if rule_name not in cfg['rules']:
+                state['message'] = f"Rule '{rule_name}' not found"
+                return False
 
-        save_config(config)
+            # Update rule
+            cfg['rules'][rule_name].update({
+                'get_type': get_type,
+                'get_count': get_count,
+                'keep_type': keep_type,
+                'keep_count': keep_count,
+                'action_option': request.form.get('action_option', 'monitor'),
+                'monitor_watched': 'monitor_watched' in request.form,
+                'keep_season_premieres': 'keep_season_premieres' in request.form,
+                'grace_watched': grace_watched,
+                'grace_unwatched': grace_unwatched,
+                'dormant_days': dormant_days,
+                'min_retention_days': min_retention_days
+            })
+
+            # Handle default rule setting
+            if 'set_as_default' in request.form:
+                cfg['default_rule'] = rule_name
+            elif rule_name == cfg.get('default_rule'):
+                # If this was the default rule but checkbox is unchecked, we need a new default
+                # Set the first available rule as default, or remove default if
+                # this is the only rule
+                other_rules = [r for r in cfg['rules'].keys() if r != rule_name]
+                if other_rules:
+                    cfg['default_rule'] = other_rules[0]
+                else:
+                    cfg.pop('default_rule', None)
+
+        config = mutate_config(_save_rule)
+        if 'message' in state:
+            return redirect(
+                url_for(
+                    'index',
+                    message=state['message']))
 
         message = f"Rule '{rule_name}' updated successfully"
         if 'set_as_default' in request.form and config.get(
@@ -712,6 +756,12 @@ def edit_rule(rule_name):
 
         return redirect(url_for('index', message=message))
 
+    config = load_config()
+    if rule_name not in config['rules']:
+        return redirect(
+            url_for(
+                'index',
+                message=f"Rule '{rule_name}' not found"))
     rule = config['rules'][rule_name]
     return render_template(
         'edit_rule.html',
@@ -745,19 +795,20 @@ def sonarr_series_url_simple(series_id):
 @app.route('/delete-rule/<rule_name>', methods=['POST'])
 def delete_rule(rule_name):
     """Delete a rule."""
-    config = load_config()
-    if rule_name not in config['rules']:
-        return redirect(
-            url_for(
-                'index',
-                message=f"Rule '{rule_name}' not found"))
-    if rule_name == config.get('default_rule'):
-        return redirect(
-            url_for(
-                'index',
-                message="Cannot delete the default rule"))
-    del config['rules'][rule_name]
-    save_config(config)
+    state = {}
+
+    def _delete(cfg):
+        if rule_name not in cfg['rules']:
+            state['message'] = f"Rule '{rule_name}' not found"
+            return False
+        if rule_name == cfg.get('default_rule'):
+            state['message'] = "Cannot delete the default rule"
+            return False
+        del cfg['rules'][rule_name]
+
+    mutate_config(_delete)
+    if 'message' in state:
+        return redirect(url_for('index', message=state['message']))
     return redirect(
         url_for(
             'index',
@@ -767,47 +818,56 @@ def delete_rule(rule_name):
 @app.route('/assign-rules', methods=['POST'])
 def assign_rules():
     """Assign series to rules while preserving activity data."""
-    config = load_config()
     rule_name = request.form.get('rule_name')
     series_ids = request.form.getlist('series_ids')
-    if not rule_name or rule_name not in config['rules']:
-        return redirect(url_for('index', message="Invalid rule selected"))
+    state = {}
 
-    # STEP 1: Collect existing activity data BEFORE removing
-    existing_activity = {}
-    for series_id in series_ids:
-        for rule, details in config['rules'].items():
-            series_dict = details.get('series', {})
-            if series_id in series_dict and isinstance(
-                    series_dict[series_id], dict):
-                # Preserve the complete activity data
-                existing_activity[series_id] = series_dict[series_id].copy()
-                break
+    def _assign(cfg):
+        if not rule_name or rule_name not in cfg['rules']:
+            state['message'] = "Invalid rule selected"
+            return False
 
-    # STEP 2: Remove from old rules
-    for rule, details in config['rules'].items():
-        series_dict = details.get('series', {})
+        # STEP 1: Collect existing activity data BEFORE removing
+        existing_activity = {}
         for series_id in series_ids:
-            if series_id in series_dict:
-                del series_dict[series_id]
+            for rule, details in cfg['rules'].items():
+                series_dict = details.get('series', {})
+                if series_id in series_dict and isinstance(
+                        series_dict[series_id], dict):
+                    # Preserve the complete activity data
+                    existing_activity[series_id] = series_dict[series_id].copy()
+                    break
 
-    # STEP 3: Add to new rule WITH preserved activity data
-    target_series_dict = config['rules'][rule_name].get('series', {})
-    preserved_count = 0
-    for series_id in series_ids:
-        if series_id in existing_activity:
-            # Preserve complete data!
-            target_series_dict[series_id] = existing_activity[series_id]
-            preserved_count += 1
-        else:
-            target_series_dict[series_id] = {
-                'activity_date': None}  # New series
+        # STEP 2: Remove from old rules
+        for rule, details in cfg['rules'].items():
+            series_dict = details.get('series', {})
+            for series_id in series_ids:
+                if series_id in series_dict:
+                    del series_dict[series_id]
 
-    save_config(config)
+        # STEP 3: Add to new rule WITH preserved activity data
+        target_rule = cfg['rules'][rule_name]
+        target_series_dict = target_rule.setdefault('series', {})
+        preserved_count = 0
+        for series_id in series_ids:
+            if series_id in existing_activity:
+                # Preserve complete data!
+                target_series_dict[series_id] = existing_activity[series_id]
+                preserved_count += 1
+            else:
+                target_series_dict[series_id] = {
+                    'activity_date': None}  # New series
+
+        state['preserved_count'] = preserved_count
+
+    mutate_config(_assign)
+    if 'message' in state:
+        return redirect(url_for('index', message=state['message']))
 
     message = f"Assigned {len(series_ids)} series to rule '{rule_name}'"
-    if preserved_count > 0:
-        message += f" (preserved activity data for {preserved_count} series)"
+    if state.get('preserved_count', 0) > 0:
+        message += f" (preserved activity data for {
+            state['preserved_count']} series)"
 
     return redirect(url_for('index', message=message))
 
@@ -880,12 +940,18 @@ def inject_service_urls():
 @app.route('/set-default-rule', methods=['POST'])
 def set_default_rule():
     """Set the default rule."""
-    config = load_config()
     rule_name = request.form.get('rule_name')
-    if rule_name not in config['rules']:
-        return redirect(url_for('index', message="Invalid rule selected"))
-    config['default_rule'] = rule_name
-    save_config(config)
+    state = {}
+
+    def _set_default(cfg):
+        if rule_name not in cfg['rules']:
+            state['message'] = "Invalid rule selected"
+            return False
+        cfg['default_rule'] = rule_name
+
+    mutate_config(_set_default)
+    if 'message' in state:
+        return redirect(url_for('index', message=state['message']))
     return redirect(
         url_for(
             'index',
@@ -895,17 +961,16 @@ def set_default_rule():
 @app.route('/unassign-series', methods=['POST'])
 def unassign_series():
     """Unassign series from all rules."""
-    config = load_config()
     series_ids = request.form.getlist('series_ids')
-    total_removed = 0
-    for rule_name, details in config['rules'].items():
-        original_count = len(details.get('series', {}))
-        series_dict = details.get('series', {})
-        for series_id in series_ids:
-            if series_id in series_dict:
-                del series_dict[series_id]
-        total_removed += original_count - len(details['series'])
-    save_config(config)
+
+    def _unassign(cfg):
+        for rule_name, details in cfg['rules'].items():
+            series_dict = details.get('series', {})
+            for series_id in series_ids:
+                if series_id in series_dict:
+                    del series_dict[series_id]
+
+    mutate_config(_unassign)
     return redirect(
         url_for(
             'index',
@@ -948,13 +1013,14 @@ def api_unmanage_series():
         series_map = {str(s['id']): s['title'] for s in all_series}
 
         # Remove from all rules
-        config = load_config()
-        for rule_name, details in config['rules'].items():
-            series_dict = details.get('series', {})
-            for series_id in series_ids:
-                if series_id in series_dict:
-                    del series_dict[series_id]
-        save_config(config)
+        def _remove_from_rules(cfg):
+            for rule_name, details in cfg['rules'].items():
+                series_dict = details.get('series', {})
+                for series_id in series_ids:
+                    if series_id in series_dict:
+                        del series_dict[series_id]
+
+        mutate_config(_remove_from_rules)
 
         # Process each series
         unmonitored_count = 0
@@ -1023,14 +1089,16 @@ def api_remanage_series():
 
         # Optionally assign to rule
         if rule_name:
-            config = load_config()
-            if rule_name in config['rules']:
-                if 'series' not in config['rules'][rule_name]:
-                    config['rules'][rule_name]['series'] = {}
-                config['rules'][rule_name]['series'][str(series_id)] = {
+            def _assign_to_rule(cfg):
+                if rule_name not in cfg['rules']:
+                    return False
+                if 'series' not in cfg['rules'][rule_name]:
+                    cfg['rules'][rule_name]['series'] = {}
+                cfg['rules'][rule_name]['series'][str(series_id)] = {
                     'activity_date': None
                 }
-                save_config(config)
+
+            mutate_config(_assign_to_rule)
 
         return jsonify({
             'success': True,
@@ -1263,25 +1331,31 @@ def series_stats():
 def cleanup_config_rules():
     """Clean up config by removing non-existent series."""
     try:
-        config = load_config()
         existing_series = get_sonarr_series()
         existing_series_ids = set(str(series['id'])
                                   for series in existing_series)
-        changes_made = False
-        for rule_name, rule_details in config['rules'].items():
-            original_count = len(rule_details.get('series', {}))
-            rule_details['series'] = {
-                series_id: details for series_id, details in rule_details.get(
-                    'series', {}).items() if series_id in existing_series_ids}
-            if len(rule_details['series']) != original_count:
-                removed_count = original_count - len(rule_details['series'])
-                app.logger.info(
-                    f"Cleaned up rule '{rule_name}': Removed {removed_count} non-existent series")
-                changes_made = True
-        config['rules'] = {rule: details for rule, details in config['rules'].items(
-        ) if details.get('series') or rule == config.get('default_rule', 'default')}
-        if changes_made:
-            save_config(config)
+        state = {}
+
+        def _cleanup(cfg):
+            changes_made = False
+            for rule_name, rule_details in cfg['rules'].items():
+                original_count = len(rule_details.get('series', {}))
+                rule_details['series'] = {
+                    series_id: details for series_id, details in rule_details.get(
+                        'series', {}).items() if series_id in existing_series_ids}
+                if len(rule_details['series']) != original_count:
+                    removed_count = original_count - len(rule_details['series'])
+                    app.logger.info(
+                        f"Cleaned up rule '{rule_name}': Removed {removed_count} non-existent series")
+                    changes_made = True
+            cfg['rules'] = {rule: details for rule, details in cfg['rules'].items(
+            ) if details.get('series') or rule == cfg.get('default_rule', 'default')}
+            state['changes_made'] = changes_made
+            if not changes_made:
+                return False
+
+        mutate_config(_cleanup)
+        if state.get('changes_made'):
             app.logger.info("Configuration cleanup completed")
     except Exception as e:
         app.logger.error(f"Error during config cleanup: {str(e)}")
@@ -1434,7 +1508,9 @@ def update_global_settings():
             'auto_assign_new_series': bool(auto_assign_new_series)
         }
 
-        media_processor.save_global_settings(settings)
+        # Read-modify-write under the settings lock so unrelated keys
+        # (e.g. unmanaged_series) and concurrent writers are preserved
+        media_processor.mutate_global_settings(lambda s: s.update(settings))
 
         app.logger.info(f"Global settings updated: {settings}")
 
@@ -1624,16 +1700,16 @@ def dry_run_settings():
     if request.method == 'POST':
         try:
             app.logger.info(f"Form data received: {dict(request.form)}")
-            config = load_config()
 
-            for rule_name in config.get('rules', {}).keys():
-                rule_dry_run_key = f'rule_dry_run_{rule_name}'
-                rule_dry_run = rule_dry_run_key in request.form
-                app.logger.info(
-                    f"Setting {rule_name} dry_run to: {rule_dry_run}")
-                config['rules'][rule_name]['dry_run'] = rule_dry_run
+            def _apply_dry_run(cfg):
+                for rule_name in list(cfg.get('rules', {}).keys()):
+                    rule_dry_run_key = f'rule_dry_run_{rule_name}'
+                    rule_dry_run = rule_dry_run_key in request.form
+                    app.logger.info(
+                        f"Setting {rule_name} dry_run to: {rule_dry_run}")
+                    cfg['rules'][rule_name]['dry_run'] = rule_dry_run
 
-            save_config(config)
+            mutate_config(_apply_dry_run)
             app.logger.info("save_config() called")
 
             return redirect(
@@ -2411,49 +2487,58 @@ def process_sonarr_webhook():
 
             # Add to default rule
             try:
-                config = load_config()
-                default_rule_name = config.get('default_rule', 'default')
+                series_id_str = str(series_id)
+                state = {}
+
+                def _auto_assign(cfg):
+                    default_rule_name = cfg.get('default_rule', 'default')
+                    state['default_rule_name'] = default_rule_name
+
+                    if default_rule_name not in cfg['rules']:
+                        app.logger.error(
+                            f"Default rule '{default_rule_name}' not found in config!")
+                        state['message'] = f"Default rule '{default_rule_name}' not found"
+                        return False
+
+                    # Get the specific rule we're modifying
+                    target_rule = cfg['rules'][default_rule_name]
+
+                    # Ensure series dict structure exists
+                    if 'series' not in target_rule:
+                        target_rule['series'] = {}
+
+                    series_dict = target_rule['series']
+                    if not isinstance(series_dict, dict):
+                        app.logger.warning(
+                            f"Converting series from {
+                                type(series_dict)} to dict for rule '{default_rule_name}'")
+                        series_dict = {}
+                        target_rule['series'] = series_dict
+
+                    # Add series if not already present
+                    if series_id_str not in series_dict:
+                        # Validate config before saving
+                        if len(cfg['rules']) < 1:
+                            app.logger.error(
+                                f"CONFIG CORRUPTION DETECTED! Only {len(cfg['rules'])} rules found")
+                            state['message'] = "Config corruption detected, save aborted"
+                            return False
+                        series_dict[series_id_str] = {'activity_date': None}
+                        state['added'] = True
+
+                config = mutate_config(_auto_assign)
+                default_rule_name = state['default_rule_name']
 
                 app.logger.info(
                     f"Adding {series_title} to default rule '{default_rule_name}'")
 
-                if default_rule_name not in config['rules']:
-                    app.logger.error(
-                        f"Default rule '{default_rule_name}' not found in config!")
+                if 'message' in state:
                     return jsonify(
-                        {"status": "error", "message": f"Default rule '{default_rule_name}' not found"}), 500
+                        {"status": "error", "message": state['message']}), 500
 
-                series_id_str = str(series_id)
-
-                # Get the specific rule we're modifying
-                target_rule = config['rules'][default_rule_name]
-
-                # Ensure series dict structure exists
-                if 'series' not in target_rule:
-                    target_rule['series'] = {}
-
-                series_dict = target_rule['series']
-                if not isinstance(series_dict, dict):
-                    app.logger.warning(
-                        f"Converting series from {
-                            type(series_dict)} to dict for rule '{default_rule_name}'")
-                    series_dict = {}
-                    target_rule['series'] = series_dict
-
-                # Add series if not already present
-                if series_id_str not in series_dict:
-                    series_dict[series_id_str] = {'activity_date': None}
+                if state.get('added'):
                     app.logger.info(
                         f"Added series {series_id_str} to rule '{default_rule_name}'")
-
-                    # Validate config before saving
-                    if len(config['rules']) < 1:
-                        app.logger.error(
-                            f"CONFIG CORRUPTION DETECTED! Only {len(config['rules'])} rules found")
-                        return jsonify(
-                            {"status": "error", "message": "Config corruption detected, save aborted"}), 500
-
-                    save_config(config)
                     app.logger.info(
                         f"✓ Successfully added {series_title} to default rule '{default_rule_name}'")
                 else:
@@ -3104,19 +3189,11 @@ def add_test_activity(series_id):
         current_time = int(time.time())
         watch_time = current_time - (days_ago * 24 * 60 * 60)
 
-        # Update config.json directly
-        config = load_config()
-        for rule_name, rule_details in config['rules'].items():
-            series_dict = rule_details.get('series', {})
-            if str(series_id) in series_dict:
-                series_dict[str(series_id)] = {
-                    'activity_date': watch_time,
-                    'last_season': season,
-                    'last_episode': episode
-                }
-                break
-
-        save_config(config)
+        # Update config.json directly (locked read-modify-write, keeps
+        # unrelated per-series keys)
+        import media_processor
+        media_processor.update_activity_date(
+            series_id, season, episode, timestamp=watch_time)
 
         return jsonify({
             "status": "success",

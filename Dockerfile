@@ -25,6 +25,7 @@ COPY episeerr.py .
 COPY media_processor.py .
 COPY episeerr_utils.py .
 COPY sonarr_utils.py .
+COPY config_io.py .
 COPY templates/ templates/
 COPY static/ static/
 
