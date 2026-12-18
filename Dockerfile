@@ -21,11 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN mkdir -p /app/logs /app/config /app/data /app/temp
 
 # Copy application files
-COPY episeerr.py .
-COPY media_processor.py .
-COPY episeerr_utils.py .
-COPY sonarr_utils.py .
-COPY config_io.py .
+COPY *.py ./
 COPY templates/ templates/
 COPY static/ static/
 
