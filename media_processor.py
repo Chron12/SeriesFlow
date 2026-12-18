@@ -264,47 +264,50 @@ def update_activity_date(
                 str(e)}")
 
 
-def get_activity_date_with_hierarchy(
-        series_id,
-        series_title=None,
-        return_complete=False):
-    """
-    Get activity date using hierarchy: config.json, Tautulli, Jellyfin, Sonarr.
+class ActivityLookupError(Exception):
+    """A watch-history lookup failed (as opposed to finding no history)."""
 
-    Args:
-        return_complete: If True, returns (timestamp, season, episode) when available
-                        If False, returns just timestamp (existing behavior)
-    """
-    logger.info(
-        f"🔍 Getting activity date for series {series_id} ({series_title})")
 
-    # Step 1: Check config.json (PRIMARY SOURCE)
+# Per-run memo of resolved activity; None outside run_unified_cleanup.
+_activity_cache = None
+
+
+def _resolve_activity(series_id, series_title, tvdb_id=None):
+    """Return (timestamp, season, episode) for a series, memoized per run.
+
+    Position is None when unknown. Raises ActivityLookupError when Tautulli or
+    Jellyfin could not be queried: that is never the same as "not watched".
+    """
+    if _activity_cache is not None and series_id in _activity_cache:
+        cached = _activity_cache[series_id]
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
+    try:
+        result = _lookup_activity(series_id, series_title, tvdb_id)
+    except ActivityLookupError as e:
+        logger.warning(
+            f"Activity lookup failed for series {series_id} ({series_title}); "
+            f"skipping it this run: {e}")
+        if _activity_cache is not None:
+            _activity_cache[series_id] = e
+        raise
+    if _activity_cache is not None:
+        _activity_cache[series_id] = result
+    return result
+
+
+def _lookup_activity(series_id, series_title, tvdb_id=None):
+    # Step 1: config.json activity (candidate; external data may be newer)
+    config_date = config_season = config_episode = None
     config = load_config()
     for rule_name, rule_details in config['rules'].items():
-        series_dict = rule_details.get('series', {})
-        series_data = series_dict.get(str(series_id))
-        if isinstance(series_data, dict):
-            activity_date = series_data.get('activity_date')
-            if activity_date:
-                if return_complete:
-                    last_season = series_data.get('last_season')
-                    last_episode = series_data.get('last_episode')
-                    if last_season and last_episode:
-                        logger.info(
-                            f"✅ Using complete config data for series {series_id}: S{last_season}E{last_episode} at {
-                                datetime.fromtimestamp(activity_date)}")
-                        return activity_date, last_season, last_episode
-                    else:
-                        logger.info(
-                            "Config has activity_date but missing season/episode data")
-                        # Continue to external sources for complete data
-                else:
-                    logger.info(
-                        f"✅ Using config activity date for series {series_id}: {
-                            datetime.fromtimestamp(activity_date)}")
-                    return activity_date
-
-    logger.info(f"⚠️  No config activity date for series {series_id}")
+        series_data = rule_details.get('series', {}).get(str(series_id))
+        if isinstance(series_data, dict) and series_data.get('activity_date'):
+            config_date = series_data['activity_date']
+            config_season = series_data.get('last_season')
+            config_episode = series_data.get('last_episode')
+            break
 
     # Get Sonarr title if not provided
     if not series_title:
@@ -316,86 +319,56 @@ def get_activity_date_with_hierarchy(
                 timeout=5)
             if response.ok:
                 series_title = response.json().get('title')
-                logger.info(f"Retrieved Sonarr title: {series_title}")
         except Exception as e:
             logger.warning(
-                f"Failed to get Sonarr title for series {series_id}: {
-                    str(e)}")
+                f"Failed to get Sonarr title for series {series_id}: {e}")
 
-    # Step 2: Check external services (only if title available)
-    if series_title:
-        # Check which external service is configured (user typically has one,
-        # not both)
-        tautulli_url = os.getenv('TAUTULLI_URL')
-        tautulli_api_key = os.getenv('TAUTULLI_API_KEY')
-        jellyfin_url = os.getenv('JELLYFIN_URL')
-        jellyfin_api_key = os.getenv('JELLYFIN_API_KEY')
-
-        # Prefer Tautulli if both are configured (since it's more accurate for
-        # watch tracking)
-        if tautulli_url and tautulli_api_key:
-            logger.info(f"🔍 Checking Tautulli for '{series_title}'")
-
-            # Use enhanced Tautulli function
-            tautulli_result = get_tautulli_last_watched(
-                series_title, return_complete=return_complete)
-            if tautulli_result:
-                if return_complete and isinstance(tautulli_result, tuple):
-                    timestamp, season, episode = tautulli_result
-                    logger.info(
-                        f"✅ Using complete Tautulli data for series {series_id}: S{season}E{episode} at {
-                            datetime.fromtimestamp(timestamp)}")
-                    return timestamp, season, episode
-                elif not return_complete:
-                    logger.info(
-                        f"✅ Using Tautulli date for series {series_id}: {
-                            datetime.fromtimestamp(tautulli_result)}")
-                    return tautulli_result
-            logger.info(f"⚠️  No Tautulli date found for series {series_id}")
-
-        elif jellyfin_url and jellyfin_api_key:
-            logger.info(f"🔍 Checking Jellyfin for '{series_title}'")
-
-            # Use enhanced Jellyfin function
-            jellyfin_result = get_jellyfin_last_watched(
-                series_title, return_complete=return_complete)
-            if jellyfin_result:
-                if return_complete and isinstance(jellyfin_result, tuple):
-                    timestamp, season, episode = jellyfin_result
-                    logger.info(
-                        f"✅ Using complete Jellyfin data for series {series_id}: S{season}E{episode} at {
-                            datetime.fromtimestamp(timestamp)}")
-                    return timestamp, season, episode
-                elif not return_complete:
-                    logger.info(
-                        f"✅ Using Jellyfin date for series {series_id}: {
-                            datetime.fromtimestamp(jellyfin_result)}")
-                    return jellyfin_result
-            logger.info(f"⚠️  No Jellyfin date found for series {series_id}")
-
+    # Step 2: external watch tracking (prefer Tautulli when both configured)
+    external = None
+    use_tautulli = os.getenv('TAUTULLI_URL') and os.getenv('TAUTULLI_API_KEY')
+    use_jellyfin = os.getenv('JELLYFIN_URL') and os.getenv('JELLYFIN_API_KEY')
+    if use_tautulli or use_jellyfin:
+        if not series_title:
+            raise ActivityLookupError(f"no title for series {series_id}")
+        if use_tautulli:
+            external = get_tautulli_last_watched(
+                series_title, return_complete=True, tvdb_id=tvdb_id)
         else:
-            logger.info(
-                "No external watch tracking configured (Tautulli/Jellyfin)")
+            external = get_jellyfin_last_watched(
+                series_title, return_complete=True)
 
-    # Step 3: Check Sonarr episode file dates (FINAL FALLBACK)
-    logger.info(f"🔍 Checking Sonarr file dates for series {series_id}")
+    # Step 3: newer of config and external wins (config on ties)
+    if external and (not config_date or external[0] > config_date):
+        return external
+    if config_date:
+        return config_date, config_season, config_episode
+
+    # Step 4: Sonarr file date, date-only (no known watch position)
     sonarr_date = get_sonarr_latest_file_date(series_id)
     if sonarr_date:
-        if return_complete:
-            logger.info(
-                f"✅ Using Sonarr file date with S1E1 fallback for series {series_id}: {
-                    datetime.fromtimestamp(sonarr_date)}")
-            return sonarr_date, 1, 1  # Default fallback
-        else:
-            logger.info(
-                f"✅ Using Sonarr file date for series {series_id}: {
-                    datetime.fromtimestamp(sonarr_date)}")
-            return sonarr_date
-
+        return sonarr_date, None, None
     logger.warning(f"⚠️  No activity date found for series {series_id}")
-    if return_complete:
-        return None, None, None
-    return None
+    return None, None, None
+
+
+def get_activity_date_with_hierarchy(
+        series_id,
+        series_title=None,
+        return_complete=False,
+        tvdb_id=None):
+    """
+    Get activity date: newer of config.json and Tautulli/Jellyfin, else the
+    Sonarr latest file date (date only).
+
+    Args:
+        return_complete: If True, returns (timestamp, season, episode); season
+                        and episode are None when the position is unknown.
+                        If False, returns just the timestamp.
+
+    Raises ActivityLookupError if Tautulli/Jellyfin could not be queried.
+    """
+    result = _resolve_activity(series_id, series_title, tvdb_id)
+    return result if return_complete else result[0]
 
 
 def get_server_activity():
@@ -736,44 +709,67 @@ def get_days_since_file_added(episode):
         return None
 
 
-def get_tautulli_last_watched(series_title, return_complete=False):
+def _normalize_title(title):
+    title = (title or '').lower()
+    title = re.sub(r'\s*\(\d{4}\)', '', title)  # Remove year
+    title = re.sub(r'[^\w\s]', ' ', title)      # Remove special chars
+    return ' '.join(title.split())
+
+
+def _titles_match(a, b):
+    """Exact match after normalization (year-insensitive); empty never matches."""
+    na = _normalize_title(a)
+    return bool(na) and na == _normalize_title(b)
+
+
+def _to_int(value):
+    """int(value), or None if missing/blank/invalid (0 is a valid value)."""
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def get_tautulli_last_watched(series_title, return_complete=False, tvdb_id=None):
     """
-    Get last watched date from Tautulli - ENHANCED VERSION.
+    Get last watched date from Tautulli.
 
     Args:
-        return_complete: If True, returns (timestamp, season, episode)
-                        If False, returns just timestamp (existing behavior)
+        return_complete: If True, returns (timestamp, season, episode) where
+                        season/episode are None if Tautulli did not give them.
+                        If False, returns just the timestamp.
+        tvdb_id: if given and a history row carries a tvdb guid, match on it.
+
+    Returns None only when Tautulli was reached and has no matching history.
+    Raises ActivityLookupError if Tautulli is unconfigured, unreachable or
+    returns an error.
     """
+    tautulli_url = os.getenv('TAUTULLI_URL')
+    tautulli_api_key = os.getenv('TAUTULLI_API_KEY')
+
+    if not tautulli_url or not tautulli_api_key:
+        raise ActivityLookupError("Tautulli not configured")
+
+    if not _normalize_title(series_title):
+        return None
+
+    def row_matches(row):
+        tvdb_guids = [g for g in row.get('guids') or []
+                      if str(g).startswith('tvdb://')]
+        if tvdb_id and tvdb_guids:
+            return f"tvdb://{tvdb_id}" in tvdb_guids
+        return _titles_match(row.get('grandparent_title'), series_title)
+
+    # Create smart title variations
+    title_variations = [
+        series_title,                                    # Original
+        re.sub(r'\s*\(\d{4}\)', '', series_title),      # No year
+        series_title.replace(": ", " - "),              # Colon variants
+    ]
+
     try:
-        tautulli_url = os.getenv('TAUTULLI_URL')
-        tautulli_api_key = os.getenv('TAUTULLI_API_KEY')
-
-        if not tautulli_url or not tautulli_api_key:
-            logger.warning("Tautulli not configured")
-            return None
-
-        def normalize_title(title):
-            title = title.lower()
-            title = re.sub(r'\s*\(\d{4}\)', '', title)  # Remove year
-            title = re.sub(r'[^\w\s]', ' ', title)      # Remove special chars
-            return ' '.join(title.split())
-
-        normalized_series_title = normalize_title(series_title)
-
-        # Create smart title variations
-        title_variations = [
-            series_title,                                    # Original
-            re.sub(r'\s*\(\d{4}\)', '', series_title),      # No year
-            series_title.replace(": ", " - "),              # Colon variants
-            series_title.replace(": ", " "),
-            series_title.split(" (")[0],
-            # Before parentheses
-        ]
-
         # Try each variation (but limit API calls)
-        for search_title in set(
-                title_variations[:3]):  # Limit to top 3 variations
-            normalized_search = normalize_title(search_title)
+        for search_title in dict.fromkeys(title_variations):
             logger.debug(f"Trying Tautulli title: '{search_title}'")
 
             params = {
@@ -781,7 +777,8 @@ def get_tautulli_last_watched(series_title, return_complete=False):
                 'cmd': 'get_history',
                 'media_type': 'episode',
                 'search': search_title,
-                'length': 1
+                # search is a substring match, so look past the first row
+                'length': 50
             }
 
             response = http_client.session.get(
@@ -790,74 +787,39 @@ def get_tautulli_last_watched(series_title, return_complete=False):
                 timeout=10)
 
             if not response.ok:
-                logger.warning(f"Tautulli API error: {response.status_code}")
-                continue
+                raise ActivityLookupError(
+                    f"Tautulli API error: {response.status_code}")
 
             data = response.json()
 
             if data.get('response', {}).get('result') != 'success':
-                continue
+                raise ActivityLookupError("Tautulli returned a non-success result")
 
             history = data.get('response', {}).get('data', {}).get('data', [])
 
-            if not history:
-                continue
-
-            most_recent = history[0]
-            entry_title = most_recent.get('grandparent_title', '')
-            normalized_entry = normalize_title(entry_title)
-
-            # Check if titles match
-            if (normalized_entry == normalized_search
-                or normalized_entry in normalized_series_title
-                    or normalized_series_title in normalized_entry):
-
-                last_watched = most_recent.get('date')
-
-                if last_watched:
-                    try:
-                        timestamp = int(last_watched)
-
-                        if return_complete:
-                            # Extract season and episode data
-                            season_num = most_recent.get(
-                                'parent_media_index')  # Season number
-                            episode_num = most_recent.get(
-                                'media_index')        # Episode number
-
-                            if season_num and episode_num:
-                                season = int(season_num)
-                                episode = int(episode_num)
-                                logger.info(
-                                    f"Found complete Tautulli data for '{entry_title}': S{season}E{episode} at {
-                                        datetime.fromtimestamp(timestamp)}")
-                                return timestamp, season, episode
-                            else:
-                                # Fallback to timestamp with default
-                                # season/episode
-                                logger.info(
-                                    f"Found Tautulli timestamp for '{entry_title}' with S1E1 fallback: {
-                                        datetime.fromtimestamp(timestamp)}")
-                                return timestamp, 1, 1
-                        else:
-                            # Existing behavior - just timestamp
-                            logger.info(
-                                f"Found Tautulli watch for '{entry_title}': {
-                                    datetime.fromtimestamp(timestamp)}")
-                            return timestamp
-
-                    except (ValueError, TypeError):
-                        continue
+            for row in history:
+                if not row_matches(row):
+                    continue
+                timestamp = _to_int(row.get('date'))
+                if timestamp is None:
+                    continue
+                logger.info(
+                    f"Found Tautulli watch for '{row.get('grandparent_title')}': "
+                    f"{datetime.fromtimestamp(timestamp)}")
+                if return_complete:
+                    return (timestamp,
+                            _to_int(row.get('parent_media_index')),
+                            _to_int(row.get('media_index')))
+                return timestamp
 
         logger.info(f"No Tautulli watch history found for '{series_title}'")
         return None
 
-    except requests.exceptions.Timeout:
-        logger.error(f"Tautulli timeout for series '{series_title}'")
-        return None
+    except ActivityLookupError:
+        raise
     except Exception as e:
-        logger.error(f"Tautulli error for series '{series_title}': {str(e)}")
-        return None
+        raise ActivityLookupError(
+            f"Tautulli error for series '{series_title}': {e}") from e
 
 
 def get_jellyfin_user_id(jellyfin_url, jellyfin_api_key, username):
@@ -900,8 +862,13 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
     Get last watched date from Jellyfin - ENHANCED VERSION.
 
     Args:
-        return_complete: If True, returns (timestamp, season, episode) when available
-                        If False, returns just timestamp (existing behavior)
+        return_complete: If True, returns (timestamp, season, episode); season
+                        and episode are None when unknown.
+                        If False, returns just timestamp.
+
+    Returns None only when Jellyfin was reached and has no matching history.
+    Raises ActivityLookupError if Jellyfin is unconfigured, unreachable or
+    returns an error.
     """
     try:
         jellyfin_url = os.getenv('JELLYFIN_URL')
@@ -910,8 +877,7 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
             'JELLYFIN_USER_ID')  # Could be username or GUID
 
         if not all([jellyfin_url, jellyfin_api_key, jellyfin_user_input]):
-            logger.warning("Jellyfin not configured")
-            return None
+            raise ActivityLookupError("Jellyfin not configured")
 
         # Check if the user input is already a GUID (contains hyphens) or a
         # username
@@ -927,15 +893,11 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
                 jellyfin_url, jellyfin_api_key, jellyfin_user_input)
 
             if not jellyfin_user_id:
-                logger.warning(
+                raise ActivityLookupError(
                     f"Could not find User ID for username '{jellyfin_user_input}'")
-                return None
 
-        def normalize_title(title):
-            title = title.lower()
-            title = re.sub(r'\s*\(\d{4}\)', '', title)  # Remove year
-            title = re.sub(r'[^\w\s]', ' ', title)      # Remove special chars
-            return ' '.join(title.split())
+        if not _normalize_title(series_title):
+            return None
 
         headers = {'X-Emby-Token': jellyfin_api_key}
 
@@ -964,17 +926,12 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
                 data = response.json()
                 items = data.get('Items', [])
 
-                normalized_series_title = normalize_title(series_title)
-
                 # Find the most recent episode from this series
                 for item in items:
                     series_name = item.get('SeriesName', '')
-                    normalized_item = normalize_title(series_name)
 
                     # Check for title match
-                    if (normalized_series_title == normalized_item
-                        or normalized_series_title in normalized_item
-                            or normalized_item in normalized_series_title):
+                    if _titles_match(series_name, series_title):
 
                         user_data = item.get('UserData', {})
                         last_played = user_data.get('LastPlayedDate')
@@ -982,7 +939,8 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
                         episode_number = item.get(
                             'IndexNumber')       # Episode
 
-                        if last_played and season_number and episode_number:
+                        if (last_played and season_number is not None
+                                and episode_number is not None):
                             try:
                                 # Handle Jellyfin's ISO date format
                                 if last_played.endswith('Z'):
@@ -1006,6 +964,9 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
                                 logger.warning(
                                     f"Invalid Jellyfin date format: {last_played} - {e}")
                                 continue
+            else:
+                raise ActivityLookupError(
+                    f"Jellyfin API error: {response.status_code}")
 
         # Fallback to existing logic (series-level LastPlayedDate)
         params = {
@@ -1021,9 +982,8 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
             timeout=10)
 
         if not response.ok:
-            logger.warning(
+            raise ActivityLookupError(
                 f"Jellyfin API error: {response.status_code} - {response.text[:200]}")
-            return None
 
         data = response.json()
         items = data.get('Items', [])
@@ -1031,16 +991,11 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
             f"Jellyfin found {
                 len(items)} series for user {jellyfin_user_input}")
 
-        normalized_series_title = normalize_title(series_title)
-
         for item in items:
             item_name = item.get('Name', '')
-            normalized_item = normalize_title(item_name)
 
-            # Check for title match with flexible matching
-            if (normalized_series_title == normalized_item
-                or normalized_series_title in normalized_item
-                    or normalized_item in normalized_series_title):
+            # Check for title match
+            if _titles_match(item_name, series_title):
 
                 logger.debug(f"Matched Jellyfin series: '{item_name}'")
 
@@ -1063,8 +1018,8 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
 
                         if return_complete:
                             logger.info(
-                                f"Found Jellyfin series LastPlayedDate for '{item_name}' with S1E1 fallback: {dt}")
-                            return timestamp, 1, 1  # Default fallback for series-level date
+                                f"Found Jellyfin series LastPlayedDate for '{item_name}' (no position): {dt}")
+                            return timestamp, None, None
                         else:
                             logger.info(
                                 f"Found Jellyfin LastPlayedDate for '{item_name}': {dt}")
@@ -1078,12 +1033,11 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
         logger.info(f"No Jellyfin watch history found for '{series_title}'")
         return None
 
-    except requests.exceptions.Timeout:
-        logger.error(f"Jellyfin timeout for series '{series_title}'")
-        return None
+    except ActivityLookupError:
+        raise
     except Exception as e:
-        logger.error(f"Jellyfin error for series '{series_title}': {str(e)}")
-        return None
+        raise ActivityLookupError(
+            f"Jellyfin error for series '{series_title}': {e}") from e
 
 
 def get_sonarr_latest_file_date(series_id):
@@ -1594,17 +1548,14 @@ def run_grace_watched_cleanup():
                     series_title = series_info['title']
 
                     # FIXED: Get complete activity data from hierarchy
-                    result = get_activity_date_with_hierarchy(
-                        series_id, series_title, return_complete=True)
-                    if isinstance(result, tuple) and len(result) == 3:
-                        activity_date, last_season, last_episode = result
-                    else:
-                        activity_date = result
-                        last_season, last_episode = 1, 1  # Fallback
+                    activity_date, last_season, last_episode = get_activity_date_with_hierarchy(
+                        series_id, series_title, return_complete=True,
+                        tvdb_id=series_info.get('tvdbId'))
 
-                    if not activity_date:
+                    if (not activity_date or last_season is None
+                            or last_episode is None):
                         cleanup_logger.debug(
-                            f"⏭️ {series_title}: No activity date from any source, skipping")
+                            f"⏭️ {series_title}: No known watch position, skipping")
                         continue
 
                     # Check if grace period has expired
@@ -1634,7 +1585,9 @@ def run_grace_watched_cleanup():
                             # Episode is "watched" if it's at or before the last watched position
                             # This INCLUDES the last watched episode (delete
                             # what you've already seen)
-                            if (season_num < last_season
+                            # Specials (season 0) are only watched when the
+                            # position itself is in season 0
+                            if (0 < season_num < last_season
                                     or (season_num == last_season
                                         and episode_num <= last_episode)):
                                 watched_episodes.append(episode)
@@ -1689,6 +1642,10 @@ def run_grace_watched_cleanup():
                         cleanup_logger.debug(
                             f"🛡️ {series_title}: Protected - only {days_since_activity:.1f} days since activity")
 
+                except ActivityLookupError as e:
+                    cleanup_logger.debug(
+                        f"Skipping series {series_id_str}: activity lookup failed: {e}")
+                    continue
                 except requests.exceptions.RequestException as e:
                     cleanup_logger.warning(
                         f"Skipping series {series_id_str}: Sonarr request failed: {e}")
@@ -1760,17 +1717,14 @@ def run_grace_unwatched_cleanup():
                     series_title = series_info['title']
 
                     # FIXED: Get complete activity data from hierarchy
-                    result = get_activity_date_with_hierarchy(
-                        series_id, series_title, return_complete=True)
-                    if isinstance(result, tuple) and len(result) == 3:
-                        activity_date, last_season, last_episode = result
-                    else:
-                        activity_date = result
-                        last_season, last_episode = 1, 1  # Fallback
+                    activity_date, last_season, last_episode = get_activity_date_with_hierarchy(
+                        series_id, series_title, return_complete=True,
+                        tvdb_id=series_info.get('tvdbId'))
 
-                    if not activity_date:
+                    if (not activity_date or last_season is None
+                            or last_episode is None):
                         cleanup_logger.debug(
-                            f"⏭️ {series_title}: No activity date from any source, skipping")
+                            f"⏭️ {series_title}: No known watch position, skipping")
                         continue
 
                     # Check if grace period has expired
@@ -1854,6 +1808,10 @@ def run_grace_unwatched_cleanup():
                         cleanup_logger.debug(
                             f"🛡️ {series_title}: Protected - only {days_since_activity:.1f} days since activity")
 
+                except ActivityLookupError as e:
+                    cleanup_logger.debug(
+                        f"Skipping series {series_id_str}: activity lookup failed: {e}")
+                    continue
                 except requests.exceptions.RequestException as e:
                     cleanup_logger.warning(
                         f"Skipping series {series_id_str}: Sonarr request failed: {e}")
@@ -1920,7 +1878,8 @@ def run_dormant_cleanup():
                         continue
 
                     activity_date = get_activity_date_with_hierarchy(
-                        series_id, series_info['title'])
+                        series_id, series_info['title'],
+                        tvdb_id=series_info.get('tvdbId'))
                     if not activity_date:
                         continue
 
@@ -1963,6 +1922,10 @@ def run_dormant_cleanup():
                                 'min_retention_days': min_retention_days
                             })
 
+                except ActivityLookupError as e:
+                    cleanup_logger.debug(
+                        f"Skipping series {series_id_str}: activity lookup failed: {e}")
+                    continue
                 except requests.exceptions.RequestException as e:
                     cleanup_logger.warning(
                         f"Skipping series {series_id_str}: Sonarr request failed: {e}")
@@ -2260,6 +2223,10 @@ def run_unified_cleanup():
         # Fail fast: never run phases against an unreachable Sonarr
         get_cached_series()
 
+        # Memoize activity lookups for the three phases of this run only
+        global _activity_cache
+        _activity_cache = {}
+
         global_settings = load_global_settings()
         storage_min_gb = global_settings.get('global_storage_min_gb')
 
@@ -2363,6 +2330,8 @@ def run_unified_cleanup():
     except Exception as e:
         cleanup_logger.error(f"❌ Error in unified cleanup: {str(e)}")
         return 0
+    finally:
+        _activity_cache = None
 # Add these to media_processor.py
 
 
