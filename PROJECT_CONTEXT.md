@@ -19,6 +19,7 @@ Short index of this repository. Read the linked documents for details.
 | [docs/episode-selection.md](docs/episode-selection.md) | Episode selection behavior |
 | [docs/global_storage_gate_guide.md](docs/global_storage_gate_guide.md) | Global storage gate |
 | [docs/sonarr_integration.md](docs/sonarr_integration.md) | Sonarr integration |
+| [docs/feature-log.md](docs/feature-log.md) | Completed features and known tech debt |
 
 ## Test
 
@@ -30,4 +31,4 @@ Runs flake8 on the application modules and `tests/`, then `pytest -q tests`. Set
 
 ## Current Status
 
-Bug sweep Dec 2026, Issues #1-#8.
+Last updated 2026-12-18. Bug sweep Issues #1-#8 complete and merged (PRs #9-#16) and deployed. Next: UI redesign (separate round).
