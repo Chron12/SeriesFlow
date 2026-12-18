@@ -691,7 +691,7 @@ def fetch_next_episodes_dropdown(
 
 def fetch_all_episodes(series_id):
     """Fetch all episodes for a series from Sonarr."""
-    url = f"{SONARR_URL}/api/v3/episode?seriesId={series_id}"
+    url = f"{SONARR_URL}/api/v3/episode?seriesId={series_id}&includeEpisodeFile=true"
     headers = {'X-Api-Key': SONARR_API_KEY}
     response = http_client.session.get(url, headers=headers)
     if response.ok:
@@ -1396,17 +1396,26 @@ def process_episodes_for_webhook(
             keep_season_premieres)
 
         if episodes_leaving_keep_block:
-            episode_file_ids = [ep['episodeFileId']
-                                for ep in episodes_leaving_keep_block if 'episodeFileId' in ep]
+            min_retention_days = rule.get('min_retention_days')
+            episode_file_ids = [
+                ep['episodeFileId'] for ep in episodes_leaving_keep_block
+                if 'episodeFileId' in ep
+                and not is_protected_by_min_retention(ep, min_retention_days)]
+            dry_run = is_dry_run_enabled(rule)
+            if episode_file_ids and not dry_run \
+                    and not storage_gate_allows_delete():
+                logger.info(
+                    "Storage gate closed or unknown - skipping keep-block delete")
+                episode_file_ids = []
             if episode_file_ids:
                 delete_episodes_in_sonarr_with_logging(
                     episode_file_ids,
-                    rule.get('dry_run', False),
+                    dry_run,
                     f"Series {series_id}"
                 )
                 logger.info(
-                    f"Immediately deleted {
-                        len(episode_file_ids)} episodes leaving keep block")
+                    f"{'Would delete' if dry_run else 'Immediately deleted'} "
+                    f"{len(episode_file_ids)} episodes leaving keep block")
 
         logger.info(f"✅ Webhook processing complete for {series_id}")
 
@@ -1451,15 +1460,31 @@ def check_time_based_cleanup(series_id, rule):
         return False, f"Error: {str(e)}"
 
 
-def is_dry_run_enabled(rule_name=None):
-    """Check if dry run is enabled (simplified version)."""
-    # Check environment variable first
+def is_dry_run_enabled(rule=None):
+    """True if dry run is on via env var, global UI toggle, or the rule."""
     if os.getenv('CLEANUP_DRY_RUN', 'false').lower() == 'true':
         return True
+    if load_global_settings().get('dry_run_mode', False):
+        return True
+    return bool(rule and rule.get('dry_run', False))
 
-    # Check rule-specific setting (you'll need to implement this based on your setup)
-    # For now, return False
-    return False
+
+def is_protected_by_min_retention(episode, min_retention_days):
+    """True if the file is too new to delete. Fails closed: an unknown
+    file age counts as protected."""
+    if not min_retention_days:
+        return False
+    days_since_added = get_days_since_file_added(episode)
+    return days_since_added is None or days_since_added < min_retention_days
+
+
+def storage_gate_allows_delete():
+    """True if no gate is configured, or free space is known and below it."""
+    storage_min_gb = load_global_settings().get('global_storage_min_gb')
+    if storage_min_gb is None:
+        return True
+    disk = get_sonarr_disk_space()
+    return bool(disk) and disk['free_space_gb'] < storage_min_gb
 
 
 def delete_episodes_in_sonarr_with_logging(
@@ -1531,10 +1556,9 @@ def run_grace_watched_cleanup():
             "🟡 GRACE WATCHED CLEANUP: Checking inactive series")
 
         config = load_config()
-        global_dry_run = os.getenv(
-            'CLEANUP_DRY_RUN',
-            'false').lower() == 'true'
         total_deleted = 0
+        would_delete = 0
+        gate_stopped = False
 
         # Get all series from Sonarr for title lookup (cached)
         all_series = get_cached_series()
@@ -1545,6 +1569,8 @@ def run_grace_watched_cleanup():
 
         # Check each rule for grace_watched settings
         for rule_name, rule in config['rules'].items():
+            if gate_stopped:
+                break
             grace_watched_days = rule.get('grace_watched')
             if not grace_watched_days:
                 continue
@@ -1553,8 +1579,7 @@ def run_grace_watched_cleanup():
             cleanup_logger.info(
                 f"📋 Rule '{rule_name}': Checking grace_watched ({grace_watched_days} days, min retention: {
                     min_retention_days or 'none'})")
-            rule_dry_run = rule.get('dry_run', False)
-            is_dry_run = global_dry_run or rule_dry_run
+            is_dry_run = is_dry_run_enabled(rule)
 
             # Check each series in this rule
             series_dict = rule.get('series', {})
@@ -1621,9 +1646,7 @@ def run_grace_watched_cleanup():
                             eligible_episodes = []
                             protected_count = 0
                             for ep in watched_episodes:
-                                days_since_added = get_days_since_file_added(
-                                    ep)
-                                if days_since_added is None or days_since_added >= min_retention_days:
+                                if not is_protected_by_min_retention(ep, min_retention_days):
                                     eligible_episodes.append(ep)
                                 else:
                                     protected_count += 1
@@ -1635,6 +1658,13 @@ def run_grace_watched_cleanup():
                         # Get episode file IDs for deletion
                         episode_file_ids = [
                             ep['episodeFileId'] for ep in eligible_episodes if 'episodeFileId' in ep]
+
+                        if episode_file_ids and not is_dry_run \
+                                and not storage_gate_allows_delete():
+                            cleanup_logger.info(
+                                "🔒 Storage gate closed or unknown - stopping")
+                            gate_stopped = True
+                            break
 
                         if episode_file_ids:
                             cleanup_logger.info(
@@ -1648,7 +1678,10 @@ def run_grace_watched_cleanup():
                                     days_since_activity:.1f} days (threshold: {grace_watched_days})",
                                 rule_name=rule_name
                             )
-                            total_deleted += len(episode_file_ids)
+                            if is_dry_run:
+                                would_delete += len(episode_file_ids)
+                            else:
+                                total_deleted += len(episode_file_ids)
                         else:
                             cleanup_logger.info(
                                 f"   ⏭️ No watched episodes to delete (last watched: S{last_season}E{last_episode})")
@@ -1667,7 +1700,8 @@ def run_grace_watched_cleanup():
                     continue
 
         cleanup_logger.info(
-            f"🟡 Grace watched cleanup: Deleted {total_deleted} episodes")
+            f"🟡 Grace watched cleanup: Deleted {total_deleted} episodes "
+            f"(dry run would delete {would_delete})")
         return total_deleted
 
     except SonarrUnavailable as e:
@@ -1688,10 +1722,9 @@ def run_grace_unwatched_cleanup():
             "⏰ GRACE UNWATCHED CLEANUP: Checking inactive series")
 
         config = load_config()
-        global_dry_run = os.getenv(
-            'CLEANUP_DRY_RUN',
-            'false').lower() == 'true'
         total_deleted = 0
+        would_delete = 0
+        gate_stopped = False
 
         # Get all series from Sonarr for title lookup (cached)
         all_series = get_cached_series()
@@ -1702,6 +1735,8 @@ def run_grace_unwatched_cleanup():
 
         # Check each rule for grace_unwatched settings
         for rule_name, rule in config['rules'].items():
+            if gate_stopped:
+                break
             grace_unwatched_days = rule.get('grace_unwatched')
             if not grace_unwatched_days:
                 continue
@@ -1710,8 +1745,7 @@ def run_grace_unwatched_cleanup():
             cleanup_logger.info(
                 f"📋 Rule '{rule_name}': Checking grace_unwatched ({grace_unwatched_days} days, min retention: {
                     min_retention_days or 'none'})")
-            rule_dry_run = rule.get('dry_run', False)
-            is_dry_run = global_dry_run or rule_dry_run
+            is_dry_run = is_dry_run_enabled(rule)
 
             # Check each series in this rule
             series_dict = rule.get('series', {})
@@ -1777,9 +1811,7 @@ def run_grace_unwatched_cleanup():
                             eligible_episodes = []
                             protected_count = 0
                             for ep in unwatched_episodes:
-                                days_since_added = get_days_since_file_added(
-                                    ep)
-                                if days_since_added is None or days_since_added >= min_retention_days:
+                                if not is_protected_by_min_retention(ep, min_retention_days):
                                     eligible_episodes.append(ep)
                                 else:
                                     protected_count += 1
@@ -1791,6 +1823,13 @@ def run_grace_unwatched_cleanup():
                         # Get episode file IDs for deletion
                         episode_file_ids = [
                             ep['episodeFileId'] for ep in eligible_episodes if 'episodeFileId' in ep]
+
+                        if episode_file_ids and not is_dry_run \
+                                and not storage_gate_allows_delete():
+                            cleanup_logger.info(
+                                "🔒 Storage gate closed or unknown - stopping")
+                            gate_stopped = True
+                            break
 
                         if episode_file_ids:
                             cleanup_logger.info(
@@ -1804,7 +1843,10 @@ def run_grace_unwatched_cleanup():
                                     days_since_activity:.1f} days (threshold: {grace_unwatched_days})",
                                 rule_name=rule_name
                             )
-                            total_deleted += len(episode_file_ids)
+                            if is_dry_run:
+                                would_delete += len(episode_file_ids)
+                            else:
+                                total_deleted += len(episode_file_ids)
                         else:
                             cleanup_logger.info(
                                 f"   ⏭️ No unwatched episodes to delete after S{last_season}E{last_episode}")
@@ -1823,7 +1865,8 @@ def run_grace_unwatched_cleanup():
                     continue
 
         cleanup_logger.info(
-            f"⏰ Grace unwatched cleanup: Deleted {total_deleted} episodes")
+            f"⏰ Grace unwatched cleanup: Deleted {total_deleted} episodes "
+            f"(dry run would delete {would_delete})")
         return total_deleted
 
     except SonarrUnavailable as e:
@@ -1841,7 +1884,6 @@ def run_dormant_cleanup():
 
         config = load_config()
         global_settings = load_global_settings()
-        global_dry_run = global_settings.get('dry_run_mode', False)
         # Check storage gate
         storage_min_gb = global_settings.get('global_storage_min_gb')
         if storage_min_gb:
@@ -1868,8 +1910,7 @@ def run_dormant_cleanup():
                 continue
 
             min_retention_days = rule.get('min_retention_days')
-            rule_dry_run = rule.get('dry_run', False)
-            is_dry_run = global_dry_run or rule_dry_run
+            is_dry_run = is_dry_run_enabled(rule)
 
             for series_id_str in rule.get('series', {}):
                 try:
@@ -1896,9 +1937,7 @@ def run_dormant_cleanup():
                             filtered_episodes = []
                             protected_count = 0
                             for ep in eligible_episodes:
-                                days_since_added = get_days_since_file_added(
-                                    ep)
-                                if days_since_added is None or days_since_added >= min_retention_days:
+                                if not is_protected_by_min_retention(ep, min_retention_days):
                                     filtered_episodes.append(ep)
                                 else:
                                     protected_count += 1
@@ -1933,14 +1972,15 @@ def run_dormant_cleanup():
 
         # Process candidates
         processed_count = 0
+        would_delete_count = 0
         candidates.sort(key=lambda x: x['days_since_activity'], reverse=True)
 
         for candidate in candidates:
             # Check storage gate again if configured
             if storage_min_gb and not candidate['is_dry_run']:
-                current_disk = get_sonarr_disk_space()
-                if current_disk and current_disk['free_space_gb'] >= storage_min_gb:
-                    cleanup_logger.info("Storage target reached")
+                if not storage_gate_allows_delete():
+                    cleanup_logger.info(
+                        "Storage target reached or disk space unknown")
                     break
 
             cleanup_logger.info(
@@ -1955,10 +1995,14 @@ def run_dormant_cleanup():
                 cleanup_type="dormant",
                 reason=f"Dormant for {candidate['days_since_activity']:.1f} days"
             )
-            processed_count += 1
+            if candidate['is_dry_run']:
+                would_delete_count += 1
+            else:
+                processed_count += 1
 
         cleanup_logger.info(
-            f"🔴 Dormant cleanup: Processed {processed_count} series")
+            f"🔴 Dormant cleanup: Processed {processed_count} series "
+            f"(dry run would process {would_delete_count})")
         return processed_count
 
     except SonarrUnavailable as e:

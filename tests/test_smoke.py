@@ -22,7 +22,7 @@ def test_fetch_all_episodes_returns_mocked_list(mock_requests):
 
     assert result == episodes
     url = mock_requests.get.call_args.args[0]
-    assert url.endswith('/api/v3/episode?seriesId=42')
+    assert '/api/v3/episode?seriesId=42&' in url
 
 
 def test_get_cached_series_returns_mocked_list(mock_requests):

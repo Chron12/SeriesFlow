@@ -69,7 +69,7 @@ def test_connection_error_skips_only_that_series(mock_requests, monkeypatch, cap
     def fake_get(url, *a, **k):
         if url.endswith('/api/v3/series'):
             return _resp([{'id': 1, 'title': 'A'}, {'id': 2, 'title': 'B'}])
-        if url.endswith('seriesId=1'):
+        if 'seriesId=1&' in url:
             raise requests.exceptions.ConnectionError('reset')
         return _resp([{'id': 20, 'hasFile': True, 'episodeFileId': 200,
                        'seasonNumber': 1, 'episodeNumber': 1}])
