@@ -15,7 +15,7 @@ SeriesFlow is a Python Flask web application for intelligent TV episode manageme
 FLASK_DEBUG=true python episeerr.py
 
 # Production (Gunicorn)
-gunicorn --workers 2 --bind 0.0.0.0:5002 --access-logfile - --error-logfile - episeerr:app
+gunicorn --workers 1 --threads 4 --bind 0.0.0.0:5002 --access-logfile - --error-logfile - episeerr:app
 
 # Docker
 docker-compose up -d
