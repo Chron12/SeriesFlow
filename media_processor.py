@@ -13,6 +13,7 @@ import subprocess
 import uuid
 import sys
 import argparse
+from config_io import atomic_write_json, locked
 
 
 # Add these imports at the top if missing
@@ -215,11 +216,10 @@ def load_config():
 
 
 def save_config(config):
-    """Save configuration to JSON file."""
+    """Save configuration to JSON file (atomic write under exclusive lock)."""
     config_path = os.getenv('CONFIG_PATH', '/app/config/config.json')
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
-    with open(config_path, 'w') as file:
-        json.dump(config, file, indent=4)
+    with locked(config_path):
+        atomic_write_json(config_path, config)
 
 
 def update_activity_date(
@@ -232,34 +232,45 @@ def update_activity_date(
     This becomes the authoritative date that overrides external services.
     """
     try:
-        config = load_config()
+        config_path = os.getenv('CONFIG_PATH', '/app/config/config.json')
         current_time = timestamp or int(time.time())
 
-        # Find the series in rules and update activity_date
-        updated = False
-        for rule_name, rule_details in config['rules'].items():
-            series_dict = rule_details.get('series', {})
-            if str(series_id) in series_dict:
-                # Store complete activity data including season/episode
-                series_dict[str(series_id)] = {
-                    'activity_date': current_time,
-                    'last_season': season_number,
-                    'last_episode': episode_number
-                }
+        # Read-modify-write under an exclusive lock, re-reading the file
+        # fresh so concurrent writers (web saves, other cleanup runs)
+        # cannot clobber each other's changes.
+        with locked(config_path):
+            config = load_config()
 
-                updated = True
+            # Find the series in rules and update activity_date
+            updated = False
+            for rule_name, rule_details in config['rules'].items():
+                series_dict = rule_details.get('series', {})
+                if str(series_id) in series_dict:
+                    # Update the entry in place so unrelated per-series
+                    # keys survive; store season/episode too
+                    entry = series_dict[str(series_id)]
+                    if not isinstance(entry, dict):
+                        entry = {}
+                        series_dict[str(series_id)] = entry
+                    entry.update({
+                        'activity_date': current_time,
+                        'last_season': season_number,
+                        'last_episode': episode_number
+                    })
+
+                    updated = True
+                    logger.info(
+                        f"📺 Updated CONFIG activity for series {series_id}: S{season_number}E{episode_number} at {
+                            datetime.fromtimestamp(current_time)}")
+                    break
+
+            if updated:
+                atomic_write_json(config_path, config)
                 logger.info(
-                    f"📺 Updated CONFIG activity for series {series_id}: S{season_number}E{episode_number} at {
-                        datetime.fromtimestamp(current_time)}")
-                break
-
-        if updated:
-            save_config(config)
-            logger.info(
-                f"✅ Config saved - series {series_id} now has complete activity data")
-        else:
-            logger.info(
-                f"Series {series_id} not found in any rule for activity update")
+                    f"✅ Config saved - series {series_id} now has complete activity data")
+            else:
+                logger.info(
+                    f"Series {series_id} not found in any rule for activity update")
 
     except Exception as e:
         logger.error(
@@ -2037,32 +2048,53 @@ def load_global_settings():
 
 
 def save_global_settings(settings):
-    """Save global settings to file."""
+    """Save global settings to file (atomic write under exclusive lock)."""
     try:
         settings_path = os.path.join(
             os.getcwd(), 'config', 'global_settings.json')
-        os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-
-        with open(settings_path, 'w') as f:
-            json.dump(settings, f, indent=4)
+        with locked(settings_path):
+            atomic_write_json(settings_path, settings)
         logger.info("Global settings saved successfully")
     except Exception as e:
         logger.error(f"Error saving global settings: {str(e)}")
 
 
+def mutate_global_settings(mutator):
+    """Read-modify-write global_settings.json under an exclusive lock.
+
+    Re-reads the settings file fresh inside the lock and applies
+    mutator(settings), so concurrent writers cannot clobber each other
+    and unrelated keys (e.g. unmanaged_series) are preserved. Nothing is
+    written if the mutator returns False. Returns the mutator's result.
+    """
+    settings_path = os.path.join(
+        os.getcwd(), 'config', 'global_settings.json')
+    with locked(settings_path):
+        try:
+            with open(settings_path, 'r') as f:
+                settings = json.load(f)
+        except (FileNotFoundError, ValueError):
+            settings = {}
+        result = mutator(settings)
+        if result is not False:
+            atomic_write_json(settings_path, settings)
+    return result
+
+
 def add_unmanaged_series(series_id, title, unmonitored_episodes=False):
     """Add a series to the unmanaged list in global_settings.json."""
     try:
-        settings = load_global_settings()
-        if 'unmanaged_series' not in settings:
-            settings['unmanaged_series'] = {}
+        def _add(settings):
+            if 'unmanaged_series' not in settings:
+                settings['unmanaged_series'] = {}
 
-        settings['unmanaged_series'][str(series_id)] = {
-            'unmanaged_at': int(time.time()),
-            'title': title,
-            'unmonitored_episodes': unmonitored_episodes
-        }
-        save_global_settings(settings)
+            settings['unmanaged_series'][str(series_id)] = {
+                'unmanaged_at': int(time.time()),
+                'title': title,
+                'unmonitored_episodes': unmonitored_episodes
+            }
+
+        mutate_global_settings(_add)
         logger.info(f"Added series {series_id} ({title}) to unmanaged list")
     except Exception as e:
         logger.error(f"Error adding series to unmanaged list: {str(e)}")
@@ -2071,12 +2103,19 @@ def add_unmanaged_series(series_id, title, unmonitored_episodes=False):
 def remove_unmanaged_series(series_id):
     """Remove a series from the unmanaged list."""
     try:
-        settings = load_global_settings()
-        if 'unmanaged_series' in settings:
-            if str(series_id) in settings['unmanaged_series']:
-                del settings['unmanaged_series'][str(series_id)]
-                save_global_settings(settings)
-                logger.info(f"Removed series {series_id} from unmanaged list")
+        state = {}
+
+        def _remove(settings):
+            if 'unmanaged_series' in settings:
+                if str(series_id) in settings['unmanaged_series']:
+                    del settings['unmanaged_series'][str(series_id)]
+                    state['removed'] = True
+                    return True
+            return False
+
+        mutate_global_settings(_remove)
+        if state.get('removed'):
+            logger.info(f"Removed series {series_id} from unmanaged list")
     except Exception as e:
         logger.error(f"Error removing series from unmanaged list: {str(e)}")
 
