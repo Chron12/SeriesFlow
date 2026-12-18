@@ -3196,7 +3196,8 @@ def jellyfin_active_polling_status():
 # Create scheduler instance
 cleanup_scheduler = OCDarrScheduler()
 app.logger.info("✓ OCDarrScheduler instantiated successfully")
-cleanup_scheduler.start_scheduler()
+if os.getenv('SERIESFLOW_DISABLE_SCHEDULER') != '1':
+    cleanup_scheduler.start_scheduler()
 
 if __name__ == '__main__':
     cleanup_config_rules()
