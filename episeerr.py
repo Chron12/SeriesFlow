@@ -15,7 +15,6 @@ from threading import Lock
 from logging.handlers import RotatingFileHandler
 import http_client
 import episeerr_utils
-from episeerr_utils import EPISEERR_DEFAULT_TAG_ID, EPISEERR_SELECT_TAG_ID
 from config_io import atomic_write_json, locked
 
 app = Flask(__name__)
@@ -2365,11 +2364,11 @@ def process_sonarr_webhook():
                     app.logger.info(
                         f"Found episeerr_select tag (ID: {tag}) for {series_title}")
                 # Also check against stored global IDs if they exist
-                if EPISEERR_DEFAULT_TAG_ID and tag == EPISEERR_DEFAULT_TAG_ID:
+                if episeerr_utils.EPISEERR_DEFAULT_TAG_ID and tag == episeerr_utils.EPISEERR_DEFAULT_TAG_ID:
                     has_episeerr_default = True
                     app.logger.info(
                         f"Found episeerr_default tag via global ID for {series_title}")
-                elif EPISEERR_SELECT_TAG_ID and tag == EPISEERR_SELECT_TAG_ID:
+                elif episeerr_utils.EPISEERR_SELECT_TAG_ID and tag == episeerr_utils.EPISEERR_SELECT_TAG_ID:
                     has_episeerr_select = True
                     app.logger.info(
                         f"Found episeerr_select tag via global ID for {series_title}")
@@ -2464,12 +2463,13 @@ def process_sonarr_webhook():
         updated_tags = []
         removed_tags = []
 
-        for tag_id in series_tags:
-            tag_label = tag_mapping.get(tag_id, '').lower()
+        for tag in series_tags:
+            # series.tags may hold tag ids or tag labels depending on the payload
+            tag_label = (tag if isinstance(tag, str) else tag_mapping.get(tag, '')).lower()
             if tag_label in ['episeerr_default', 'episeerr_select']:
                 removed_tags.append(tag_label)
             else:
-                updated_tags.append(tag_id)
+                updated_tags.append(tag)
 
         if removed_tags:
             # Update series with removed tags
@@ -3044,14 +3044,7 @@ def handle_jellyfin_webhook():
                 try:
                     from media_processor import stop_jellyfin_polling
 
-                    episode_info = {
-                        'user_name': user_name,
-                        'series_name': series_name,
-                        'season_number': int(season),
-                        'episode_number': int(episode)
-                    }
-
-                    stopped = stop_jellyfin_polling(webhook_id, episode_info)
+                    stopped = stop_jellyfin_polling(webhook_id)
 
                     if stopped:
                         app.logger.info(

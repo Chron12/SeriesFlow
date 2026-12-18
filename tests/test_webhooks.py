@@ -111,3 +111,68 @@ def test_main_webhook_mode_processes_and_deletes(tmp_path):
     proc.assert_called_once_with(7, 1, 2, rule)
     cleanup.assert_not_called()
     assert not path.exists()
+
+
+def test_jellyfin_playback_stop_stops_polling_for_session(client):
+    body = {'NotificationType': 'PlaybackStop', 'Id': 'sess-1', 'SeriesName': 'Show',
+            'SeasonNumber': 1, 'EpisodeNumber': 2, 'NotificationUsername': 'u'}
+    with mock.patch('media_processor.stop_jellyfin_polling', return_value=True) as stop:
+        r = client.post('/jellyfin-webhook', json=body)
+    assert r.status_code == 200
+    stop.assert_called_once_with('sess-1')
+
+
+def _sonarr_get(tags):
+    def get(url, **k):
+        resp = mock.Mock(ok=True, status_code=200)
+        if url.endswith('/api/v3/tag'):
+            resp.json.return_value = tags
+        elif '/api/v3/series/' in url:
+            resp.json.return_value = {'seasons': []}
+        else:
+            resp.json.return_value = []
+        return resp
+    return get
+
+
+def _series_add(client, series_tags):
+    cfg = {'default_rule': 'default', 'rules': {'default': {'series': {}}}}
+    with mock.patch('episeerr.mutate_config', side_effect=lambda fn: fn(cfg)) as mut, \
+            mock.patch('episeerr_utils.unmonitor_series', return_value=True), \
+            mock.patch('episeerr_utils.check_and_cancel_unmonitored_downloads'):
+        r = client.post('/sonarr-webhook', json={
+            'eventType': 'SeriesAdd',
+            'series': {'id': 5, 'title': 'Show', 'tvdbId': None, 'tags': series_tags}})
+    return r, mut
+
+
+def test_sonarr_seriesadd_uses_live_default_tag_id(client, mock_requests, monkeypatch):
+    import episeerr_utils
+    monkeypatch.setattr(episeerr_utils, 'EPISEERR_DEFAULT_TAG_ID', 7)
+    monkeypatch.setattr(episeerr_utils, 'EPISEERR_SELECT_TAG_ID', None)
+    mock_requests.get.side_effect = _sonarr_get([])
+    mock_requests.put.return_value = mock.Mock(ok=True)
+    r, mut = _series_add(client, [7])
+    assert r.status_code == 200
+    assert r.get_json().get('message') != 'Series has no episeerr tags, no processing needed'
+    mut.assert_called_once()
+
+
+def test_sonarr_seriesadd_removes_tag_when_tags_are_ids(client, mock_requests):
+    tags = [{'id': 7, 'label': 'episeerr_default'}, {'id': 9, 'label': 'other'}]
+    mock_requests.get.side_effect = _sonarr_get(tags)
+    mock_requests.put.return_value = mock.Mock(ok=True)
+    r, _ = _series_add(client, [7, 9])
+    assert r.status_code == 200
+    assert mock_requests.put.call_args[1]['json']['tags'] == [9]
+
+
+def test_sonarr_seriesadd_removes_tag_when_tags_are_labels(client, mock_requests):
+    tags = [{'id': 7, 'label': 'episeerr_default'}, {'id': 9, 'label': 'other'}]
+    mock_requests.get.side_effect = _sonarr_get(tags)
+    mock_requests.put.return_value = mock.Mock(ok=True)
+    r, _ = _series_add(client, ['episeerr_default', 9])
+    assert r.status_code == 200
+    payload_tags = mock_requests.put.call_args[1]['json']['tags']
+    assert 'episeerr_default' not in payload_tags
+    assert 9 in payload_tags

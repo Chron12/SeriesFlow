@@ -45,7 +45,8 @@ Automatic "next episode ready when you watch" system. **Assumes linear viewing**
 
 1. Dashboard → Plugins → Webhooks → Add New
 2. **URL**: `http://your-episeerr:5002/jellyfin-webhook`
-3. **Events**: Playback Progress (automatically triggers at 50%)
+3. **Notification Types**: Session Start and Playback Stop only (other types are ignored)
+4. **Content Type**: `application/json`
 
 ### 2. Optional: Sonarr Webhook for Auto-Assignment
 

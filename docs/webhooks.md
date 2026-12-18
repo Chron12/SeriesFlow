@@ -76,7 +76,7 @@ Webhooks enable viewing-based automation - Episeerr responds when you watch epis
    - **Server URL:** Your Jellyfin base URL (for linking to content)
    - **Webhook URL:** `http://your-episeerr-ip:5002/jellyfin-webhook`
    - **Status:** Enabled
-   - **Notification Type:** Select only "Playback Progress"
+   - **Notification Type:** Select only "Session Start" and "Playback Stop"
    - **User Filter (Optional):** Specific username(s) to track
    - **Item Type:** Episodes
    - **Send All Properties:** Enabled
