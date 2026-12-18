@@ -1265,6 +1265,10 @@ def cleanup_config_rules():
     try:
         config = load_config()
         existing_series = get_sonarr_series()
+        if not existing_series:
+            app.logger.warning(
+                "Sonarr returned no series; skipping config cleanup")
+            return
         existing_series_ids = set(str(series['id'])
                                   for series in existing_series)
         changes_made = False
@@ -3201,17 +3205,29 @@ _background_services_started = False
 _background_services_lock = threading.Lock()
 
 
+def _run_startup_work():
+    """Init and scheduler start; runs off the import path so gunicorn's worker
+    is never silent for long enough to be killed."""
+    try:
+        initialize_episeerr()
+    except Exception as e:
+        app.logger.error(f"Error during startup initialization: {str(e)}")
+    try:
+        if os.getenv('SERIESFLOW_DISABLE_SCHEDULER') != '1':
+            cleanup_scheduler.start_scheduler()
+    except Exception as e:
+        app.logger.error(f"Error starting scheduler: {str(e)}")
+
+
 def start_background_services():
-    """Run startup work (config cleanup, init, scheduler) once per process."""
+    """Start startup work (init, scheduler) once per process, in a thread."""
     global _background_services_started
     with _background_services_lock:
         if _background_services_started:
             return
         _background_services_started = True
-    cleanup_config_rules()
-    initialize_episeerr()
-    if os.getenv('SERIESFLOW_DISABLE_SCHEDULER') != '1':
-        cleanup_scheduler.start_scheduler()
+    threading.Thread(target=_run_startup_work, daemon=True,
+                     name='seriesflow-startup').start()
 
 
 # Gunicorn imports this module as 'episeerr', so services start here, once per
