@@ -1265,6 +1265,10 @@ def cleanup_config_rules():
     try:
         config = load_config()
         existing_series = get_sonarr_series()
+        if not existing_series:
+            app.logger.warning(
+                "Sonarr returned no series; skipping config cleanup")
+            return
         existing_series_ids = set(str(series['id'])
                                   for series in existing_series)
         changes_made = False
@@ -3196,12 +3200,46 @@ def jellyfin_active_polling_status():
 # Create scheduler instance
 cleanup_scheduler = OCDarrScheduler()
 app.logger.info("✓ OCDarrScheduler instantiated successfully")
-if os.getenv('SERIESFLOW_DISABLE_SCHEDULER') != '1':
-    cleanup_scheduler.start_scheduler()
+
+_background_services_started = False
+_background_services_lock = threading.Lock()
+
+
+def _run_startup_work():
+    """Init and scheduler start; runs off the import path so gunicorn's worker
+    is never silent for long enough to be killed."""
+    try:
+        initialize_episeerr()
+    except Exception as e:
+        app.logger.error(f"Error during startup initialization: {str(e)}")
+    try:
+        if os.getenv('SERIESFLOW_DISABLE_SCHEDULER') != '1':
+            cleanup_scheduler.start_scheduler()
+    except Exception as e:
+        app.logger.error(f"Error starting scheduler: {str(e)}")
+
+
+def start_background_services():
+    """Start startup work (init, scheduler) once per process, in a thread."""
+    global _background_services_started
+    with _background_services_lock:
+        if _background_services_started:
+            return
+        _background_services_started = True
+    threading.Thread(target=_run_startup_work, daemon=True,
+                     name='seriesflow-startup').start()
+
+
+# Gunicorn imports this module as 'episeerr', so services start here, once per
+# worker process. `python episeerr.py` (__main__) starts them in its own block.
+if __name__ != '__main__' and os.getenv('SERIESFLOW_DISABLE_SCHEDULER') != '1':
+    start_background_services()
 
 if __name__ == '__main__':
-    cleanup_config_rules()
-    initialize_episeerr()
+    # Flask's debug reloader re-runs this file in a child process; only that child
+    # (WERKZEUG_RUN_MAIN=true) starts services, unless debug is off.
+    if os.getenv('FLASK_DEBUG', 'false').lower() != 'true' or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+        start_background_services()
     app.logger.info("🚀 Enhanced Episeerr starting")
     app.run(
         host='0.0.0.0',
