@@ -158,21 +158,56 @@ def test_sonarr_seriesadd_uses_live_default_tag_id(client, mock_requests, monkey
     mut.assert_called_once()
 
 
+API_SERIES = {'id': 5, 'title': 'Show', 'qualityProfileId': 1,
+              'seasons': [{'seasonNumber': 1, 'monitored': True}], 'tags': [5, 9]}
+
+
+def _sonarr_get_full(tags, api_series=API_SERIES):
+    base = _sonarr_get(tags)
+
+    def get(url, **k):
+        if url.endswith('/api/v3/series/5'):
+            resp = mock.Mock(ok=True, status_code=200)
+            resp.json.return_value = json.loads(json.dumps(api_series))
+            return resp
+        return base(url, **k)
+    return get
+
+
+TAG_LIST = [{'id': 5, 'label': 'episeerr_default'}, {'id': 9, 'label': 'other'}]
+
+
 def test_sonarr_seriesadd_removes_tag_when_tags_are_ids(client, mock_requests):
-    tags = [{'id': 7, 'label': 'episeerr_default'}, {'id': 9, 'label': 'other'}]
-    mock_requests.get.side_effect = _sonarr_get(tags)
+    mock_requests.get.side_effect = _sonarr_get_full(TAG_LIST)
     mock_requests.put.return_value = mock.Mock(ok=True)
-    r, _ = _series_add(client, [7, 9])
+    r, _ = _series_add(client, [5, 9])
     assert r.status_code == 200
-    assert mock_requests.put.call_args[1]['json']['tags'] == [9]
+    payload = mock_requests.put.call_args[1]['json']
+    assert payload['qualityProfileId'] == 1
+    assert payload['seasons'] == API_SERIES['seasons']
+    assert payload['tags'] == [9]
 
 
 def test_sonarr_seriesadd_removes_tag_when_tags_are_labels(client, mock_requests):
-    tags = [{'id': 7, 'label': 'episeerr_default'}, {'id': 9, 'label': 'other'}]
-    mock_requests.get.side_effect = _sonarr_get(tags)
+    mock_requests.get.side_effect = _sonarr_get_full(TAG_LIST)
     mock_requests.put.return_value = mock.Mock(ok=True)
-    r, _ = _series_add(client, ['episeerr_default', 9])
+    r, _ = _series_add(client, ['episeerr_default', 'other'])
     assert r.status_code == 200
-    payload_tags = mock_requests.put.call_args[1]['json']['tags']
-    assert 'episeerr_default' not in payload_tags
-    assert 9 in payload_tags
+    payload = mock_requests.put.call_args[1]['json']
+    assert payload['qualityProfileId'] == 1
+    assert payload['seasons'] == API_SERIES['seasons']
+    assert payload['tags'] == [9]
+
+
+def test_sonarr_seriesadd_skips_put_when_series_get_fails(client, mock_requests):
+    base = _sonarr_get(TAG_LIST)
+
+    def get(url, **k):
+        if url.endswith('/api/v3/series/5'):
+            return mock.Mock(ok=False, status_code=500)
+        return base(url, **k)
+    mock_requests.get.side_effect = get
+    mock_requests.put.return_value = mock.Mock(ok=True)
+    r, _ = _series_add(client, ['episeerr_default', 'other'])
+    assert r.status_code == 200
+    mock_requests.put.assert_not_called()

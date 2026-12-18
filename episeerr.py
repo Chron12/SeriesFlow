@@ -2460,7 +2460,6 @@ def process_sonarr_webhook():
 
         # Remove episeerr tags from the series
         app.logger.info(f"Removing episeerr tags from {series_title}")
-        updated_tags = []
         removed_tags = []
 
         for tag in series_tags:
@@ -2468,25 +2467,40 @@ def process_sonarr_webhook():
             tag_label = (tag if isinstance(tag, str) else tag_mapping.get(tag, '')).lower()
             if tag_label in ['episeerr_default', 'episeerr_select']:
                 removed_tags.append(tag_label)
-            else:
-                updated_tags.append(tag)
 
         if removed_tags:
-            # Update series with removed tags
-            update_payload = series.copy()
-            update_payload['tags'] = updated_tags
-
-            update_response = http_client.session.put(
-                f"{SONARR_URL}/api/v3/series",
-                headers=headers,
-                json=update_payload)
-            if update_response.ok:
-                app.logger.info(
-                    f"✓ Removed tags {removed_tags} from {series_title}")
-            else:
+            # PUT the full series object from the Sonarr API, never the webhook's partial one
+            try:
+                series_response = http_client.session.get(
+                    f"{SONARR_URL}/api/v3/series/{series_id}", headers=headers)
+            except Exception as e:
                 app.logger.error(
-                    f"Failed to remove tags from {series_title}: {
-                        update_response.text}")
+                    f"Error fetching {series_title} from Sonarr, skipping tag removal: {str(e)}")
+                series_response = None
+
+            if series_response is not None and not series_response.ok:
+                app.logger.error(
+                    f"Failed to fetch {series_title} from Sonarr, skipping tag removal: {series_response.status_code}")
+            elif series_response is not None:
+                update_payload = series_response.json()
+                api_tags = update_payload.get('tags', [])
+                updated_tags = [
+                    tag for tag in api_tags
+                    if tag_mapping.get(tag, '') not in ['episeerr_default', 'episeerr_select']]
+
+                if len(updated_tags) != len(api_tags):
+                    update_payload['tags'] = updated_tags
+                    update_response = http_client.session.put(
+                        f"{SONARR_URL}/api/v3/series",
+                        headers=headers,
+                        json=update_payload)
+                    if update_response.ok:
+                        app.logger.info(
+                            f"✓ Removed tags {removed_tags} from {series_title}")
+                    else:
+                        app.logger.error(
+                            f"Failed to remove tags from {series_title}: {
+                                update_response.text}")
 
         # Cancel any active downloads
         app.logger.info(f"Checking for downloads to cancel for {series_title}")
