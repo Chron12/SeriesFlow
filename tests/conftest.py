@@ -41,11 +41,12 @@ os.chdir(_TMP_ROOT)
 
 @pytest.fixture
 def mock_requests():
-    """Replace requests.get/put/post/delete with MagicMocks for the test."""
-    with mock.patch('requests.get') as get, \
-            mock.patch('requests.put') as put, \
-            mock.patch('requests.post') as post, \
-            mock.patch('requests.delete') as delete:
+    """Replace the shared session's get/put/post/delete with MagicMocks."""
+    import http_client
+    with mock.patch.object(http_client.session, 'get') as get, \
+            mock.patch.object(http_client.session, 'put') as put, \
+            mock.patch.object(http_client.session, 'post') as post, \
+            mock.patch.object(http_client.session, 'delete') as delete:
         yield SimpleNamespace(get=get, put=put, post=post, delete=delete)
 
 

@@ -1,5 +1,5 @@
 import os
-import requests
+import http_client
 from datetime import datetime
 from dotenv import load_dotenv
 import logging
@@ -31,7 +31,7 @@ def load_preferences():
 def get_series_list(preferences):
     url = f"{preferences['SONARR_URL']}/api/v3/series"
     headers = {'X-Api-Key': preferences['SONARR_API_KEY']}
-    response = requests.get(url, headers=headers)
+    response = http_client.session.get(url, headers=headers)
     if response.ok:
         series_list = response.json()
         # Sort the series list alphabetically by title
@@ -45,7 +45,7 @@ def get_series_list(preferences):
 def fetch_episode_file_details(episode_file_id):
     episode_file_url = f"{SONARR_URL}/api/v3/episodefile/{episode_file_id}"
     headers = {'X-Api-Key': SONARR_API_KEY}
-    response = requests.get(episode_file_url, headers=headers)
+    response = http_client.session.get(episode_file_url, headers=headers)
     return response.json() if response.ok else None
 
 
@@ -57,13 +57,13 @@ def fetch_series_and_episodes(preferences):
     headers = {'X-Api-Key': SONARR_API_KEY}
     active_series = []
 
-    series_response = requests.get(series_url, headers=headers)
+    series_response = http_client.session.get(series_url, headers=headers)
     series_list = series_response.json() if series_response.ok else []
 
     for series in series_list:
         episodes_url = f"{SONARR_URL}/api/v3/episode"
         params = {'seriesId': series['id']}
-        episodes_response = requests.get(
+        episodes_response = http_client.session.get(
             episodes_url, headers=headers, params=params)
         episodes = episodes_response.json() if episodes_response.ok else []
 
@@ -109,7 +109,7 @@ def fetch_upcoming_premieres(preferences):
     headers = {'X-Api-Key': SONARR_API_KEY}
     upcoming_premieres = []
 
-    series_response = requests.get(series_url, headers=headers)
+    series_response = http_client.session.get(series_url, headers=headers)
     if series_response.ok:
         series_list = series_response.json()
         for series in series_list:
