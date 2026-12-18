@@ -1,6 +1,7 @@
 import os
 import re
 import requests
+import http_client
 import logging
 from logging.handlers import RotatingFileHandler
 import json
@@ -160,16 +161,41 @@ _series_cache_time = 0
 SERIES_CACHE_TTL = 300  # 5 minutes
 
 
+class SonarrUnavailable(Exception):
+    """Sonarr could not be reached or returned an error."""
+
+
+SERIES_STALE_MAX_AGE = 3600  # 1 hour
+
+
 def get_cached_series():
-    """Get all series from Sonarr with caching to reduce API calls."""
+    """Get all series from Sonarr with caching to reduce API calls.
+
+    Raises SonarrUnavailable if the fetch fails and no cache younger than
+    SERIES_STALE_MAX_AGE exists; a failure is never treated as an empty library.
+    """
     global _series_cache, _series_cache_time
     current_time = time.time()
     if _series_cache is None or (current_time - _series_cache_time) > SERIES_CACHE_TTL:
         headers = {'X-Api-Key': SONARR_API_KEY}
-        response = requests.get(f"{SONARR_URL}/api/v3/series", headers=headers)
-        if response.ok:
-            _series_cache = response.json()
-            _series_cache_time = current_time
+        try:
+            response = http_client.session.get(f"{SONARR_URL}/api/v3/series", headers=headers)
+            if not response.ok:
+                raise SonarrUnavailable(f"Sonarr returned HTTP {response.status_code}")
+            data = response.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            error = SonarrUnavailable(f"Sonarr series fetch failed: {e}")
+            error.__cause__ = e
+            data = error
+        except SonarrUnavailable as e:
+            data = e
+        if isinstance(data, SonarrUnavailable):
+            if _series_cache is not None and (current_time - _series_cache_time) < SERIES_STALE_MAX_AGE:
+                logger.warning(f"{data}; using stale series cache")
+                return _series_cache
+            raise data
+        _series_cache = data
+        _series_cache_time = current_time
     return _series_cache or []
 
 # Load settings from a JSON configuration file
@@ -229,7 +255,7 @@ def update_activity_date(
             logger.info(
                 f"✅ Config saved - series {series_id} now has complete activity data")
         else:
-            logger.warning(
+            logger.info(
                 f"Series {series_id} not found in any rule for activity update")
 
     except Exception as e:
@@ -284,7 +310,7 @@ def get_activity_date_with_hierarchy(
     if not series_title:
         try:
             headers = {'X-Api-Key': SONARR_API_KEY}
-            response = requests.get(
+            response = http_client.session.get(
                 f"{SONARR_URL}/api/v3/series/{series_id}",
                 headers=headers,
                 timeout=5)
@@ -430,7 +456,7 @@ def get_series_id(series_name, thetvdb_id=None, themoviedb_id=None):
     url = f"{SONARR_URL}/api/v3/series"
     headers = {'X-Api-Key': SONARR_API_KEY}
     try:
-        response = requests.get(url, headers=headers)
+        response = http_client.session.get(url, headers=headers)
         if not response.ok:
             logger.error(
                 f"Failed to fetch series from Sonarr: {
@@ -505,7 +531,7 @@ def get_episode_details(series_id, season_number):
     """Fetch details of episodes for a specific series and season from Sonarr."""
     url = f"{SONARR_URL}/api/v3/episode?seriesId={series_id}&seasonNumber={season_number}"
     headers = {'X-Api-Key': SONARR_API_KEY}
-    response = requests.get(url, headers=headers)
+    response = http_client.session.get(url, headers=headers)
     if response.ok:
         return response.json()
     logger.error("Failed to fetch episode details.")
@@ -532,7 +558,7 @@ def monitor_episodes(episode_ids, monitor=True):
     headers = {'X-Api-Key': SONARR_API_KEY, 'Content-Type': 'application/json'}
     data = {"episodeIds": episode_ids, "monitored": monitor}
     action = "monitored" if monitor else "unmonitored"
-    response = requests.put(url, json=data, headers=headers)
+    response = http_client.session.put(url, json=data, headers=headers)
     if response.ok:
         logger.info(f"Episodes {episode_ids} successfully {action}.")
     else:
@@ -549,7 +575,7 @@ def trigger_episode_search_in_sonarr(episode_ids):
     url = f"{SONARR_URL}/api/v3/command"
     headers = {'X-Api-Key': SONARR_API_KEY, 'Content-Type': 'application/json'}
     data = {"name": "EpisodeSearch", "episodeIds": episode_ids}
-    response = requests.post(url, json=data, headers=headers)
+    response = http_client.session.post(url, json=data, headers=headers)
     if response.ok:
         logger.info("Episode search command sent to Sonarr successfully.")
     else:
@@ -667,7 +693,7 @@ def fetch_all_episodes(series_id):
     """Fetch all episodes for a series from Sonarr."""
     url = f"{SONARR_URL}/api/v3/episode?seriesId={series_id}"
     headers = {'X-Api-Key': SONARR_API_KEY}
-    response = requests.get(url, headers=headers)
+    response = http_client.session.get(url, headers=headers)
     if response.ok:
         return response.json()
     logger.error("Failed to fetch all episodes.")
@@ -758,7 +784,7 @@ def get_tautulli_last_watched(series_title, return_complete=False):
                 'length': 1
             }
 
-            response = requests.get(
+            response = http_client.session.get(
                 f"{tautulli_url}/api/v2",
                 params=params,
                 timeout=10)
@@ -838,7 +864,7 @@ def get_jellyfin_user_id(jellyfin_url, jellyfin_api_key, username):
     """Get Jellyfin User ID (GUID) from username."""
     try:
         headers = {'X-Emby-Token': jellyfin_api_key}
-        response = requests.get(
+        response = http_client.session.get(
             f"{jellyfin_url}/Users",
             headers=headers,
             timeout=10)
@@ -928,7 +954,7 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
                 'Limit': 50  # Get recent episodes
             }
 
-            response = requests.get(
+            response = http_client.session.get(
                 f"{jellyfin_url}/Users/{jellyfin_user_id}/Items",
                 headers=headers,
                 params=params,
@@ -988,7 +1014,7 @@ def get_jellyfin_last_watched(series_title, return_complete=False):
             'Fields': 'UserData'
         }
 
-        response = requests.get(
+        response = http_client.session.get(
             f"{jellyfin_url}/Users/{jellyfin_user_id}/Items",
             headers=headers,
             params=params,
@@ -1067,7 +1093,7 @@ def get_sonarr_latest_file_date(series_id):
         logger.info(f"Getting episode file dates for series {series_id}")
 
         # Use the correct endpoint for episode files
-        response = requests.get(
+        response = http_client.session.get(
             f"{SONARR_URL}/api/v3/episodefile?seriesId={series_id}",
             headers=headers,
             timeout=10)
@@ -1464,7 +1490,7 @@ def delete_episodes_in_sonarr_with_logging(
     for episode_file_id in episode_file_ids:
         try:
             url = f"{SONARR_URL}/api/v3/episodeFile/{episode_file_id}"
-            response = requests.delete(url, headers=headers)
+            response = http_client.session.delete(url, headers=headers)
             response.raise_for_status()
             successful_deletes += 1
             print(f"✅ Deleted episode file ID: {episode_file_id}")
@@ -1630,6 +1656,10 @@ def run_grace_watched_cleanup():
                         cleanup_logger.debug(
                             f"🛡️ {series_title}: Protected - only {days_since_activity:.1f} days since activity")
 
+                except requests.exceptions.RequestException as e:
+                    cleanup_logger.warning(
+                        f"Skipping series {series_id_str}: Sonarr request failed: {e}")
+                    continue
                 except (ValueError, TypeError) as e:
                     cleanup_logger.error(
                         f"Error processing series {series_id_str}: {
@@ -1640,6 +1670,9 @@ def run_grace_watched_cleanup():
             f"🟡 Grace watched cleanup: Deleted {total_deleted} episodes")
         return total_deleted
 
+    except SonarrUnavailable as e:
+        cleanup_logger.error(f"Aborting grace_watched cleanup: {e}")
+        return 0
     except Exception as e:
         cleanup_logger.error(f"Error in grace_watched cleanup: {str(e)}")
         return 0
@@ -1779,6 +1812,10 @@ def run_grace_unwatched_cleanup():
                         cleanup_logger.debug(
                             f"🛡️ {series_title}: Protected - only {days_since_activity:.1f} days since activity")
 
+                except requests.exceptions.RequestException as e:
+                    cleanup_logger.warning(
+                        f"Skipping series {series_id_str}: Sonarr request failed: {e}")
+                    continue
                 except (ValueError, TypeError) as e:
                     cleanup_logger.error(
                         f"Error processing series {series_id_str}: {
@@ -1789,6 +1826,9 @@ def run_grace_unwatched_cleanup():
             f"⏰ Grace unwatched cleanup: Deleted {total_deleted} episodes")
         return total_deleted
 
+    except SonarrUnavailable as e:
+        cleanup_logger.error(f"Aborting grace_unwatched cleanup: {e}")
+        return 0
     except Exception as e:
         cleanup_logger.error(f"Error in grace_unwatched cleanup: {str(e)}")
         return 0
@@ -1884,6 +1924,10 @@ def run_dormant_cleanup():
                                 'min_retention_days': min_retention_days
                             })
 
+                except requests.exceptions.RequestException as e:
+                    cleanup_logger.warning(
+                        f"Skipping series {series_id_str}: Sonarr request failed: {e}")
+                    continue
                 except (ValueError, TypeError):
                     continue
 
@@ -1917,6 +1961,9 @@ def run_dormant_cleanup():
             f"🔴 Dormant cleanup: Processed {processed_count} series")
         return processed_count
 
+    except SonarrUnavailable as e:
+        cleanup_logger.error(f"Aborting dormant cleanup: {e}")
+        return 0
     except Exception as e:
         cleanup_logger.error(f"Error in dormant cleanup: {str(e)}")
         return 0
@@ -2046,7 +2093,7 @@ def get_sonarr_disk_space():
     """Get disk space information from Sonarr."""
     try:
         headers = {'X-Api-Key': SONARR_API_KEY}
-        response = requests.get(
+        response = http_client.session.get(
             f"{SONARR_URL}/api/v3/diskspace",
             headers=headers)
         if response.ok:
@@ -2067,7 +2114,7 @@ def get_sonarr_disk_space():
                 }
         return None
     except Exception as e:
-        logger.error(f"Error getting disk space: {str(e)}")
+        logger.warning(f"Error getting disk space: {str(e)}")
         return None
 
 
@@ -2166,6 +2213,9 @@ def run_unified_cleanup():
         cleanup_logger.info("=" * 80)
         cleanup_logger.info("🚀 STARTING UNIFIED CLEANUP")
 
+        # Fail fast: never run phases against an unreachable Sonarr
+        get_cached_series()
+
         global_settings = load_global_settings()
         storage_min_gb = global_settings.get('global_storage_min_gb')
 
@@ -2263,6 +2313,9 @@ def run_unified_cleanup():
         cleanup_logger.info("=" * 80)
         return total_processed
 
+    except SonarrUnavailable as e:
+        cleanup_logger.error(f"❌ Aborting unified cleanup: {e}")
+        return 0
     except Exception as e:
         cleanup_logger.error(f"❌ Error in unified cleanup: {str(e)}")
         return 0
@@ -2280,7 +2333,7 @@ def get_jellyfin_session_by_id(session_id):
             return None
 
         headers = {'X-Emby-Token': jellyfin_api_key}
-        response = requests.get(
+        response = http_client.session.get(
             f"{jellyfin_url}/Sessions",
             headers=headers,
             timeout=10)
@@ -2596,7 +2649,7 @@ def get_jellyfin_active_episodes():
             return []
 
         headers = {'X-Emby-Token': jellyfin_api_key}
-        response = requests.get(
+        response = http_client.session.get(
             f"{jellyfin_url}/Sessions",
             headers=headers,
             timeout=10)

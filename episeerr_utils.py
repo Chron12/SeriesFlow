@@ -3,6 +3,7 @@ import os
 import json
 import time
 import requests
+import http_client
 import logging
 from logging.handlers import RotatingFileHandler
 from dotenv import load_dotenv
@@ -97,7 +98,7 @@ def _get_sonarr_tags(headers, force_refresh=False):
     if _tags_cache is None or force_refresh:
         try:
             logger.debug(f"Fetching tags from {SONARR_URL}/api/v3/tag")
-            response = requests.get(
+            response = http_client.session.get(
                 f"{SONARR_URL}/api/v3/tag",
                 headers=headers,
                 timeout=10
@@ -167,7 +168,7 @@ def create_episeerr_default_tag():
                 return EPISEERR_DEFAULT_TAG_ID
 
         logger.debug("No 'episeerr_default' tag found, creating new tag")
-        tag_create_response = requests.post(
+        tag_create_response = http_client.session.post(
             f"{SONARR_URL}/api/v3/tag",
             headers=headers,
             json={"label": "episeerr_default"},
@@ -234,7 +235,7 @@ def create_episeerr_select_tag():
                 return EPISEERR_SELECT_TAG_ID
 
         logger.debug("No 'episeerr_select' tag found, creating new tag")
-        tag_create_response = requests.post(
+        tag_create_response = http_client.session.post(
             f"{SONARR_URL}/api/v3/tag",
             headers=headers,
             json={"label": "episeerr_select"},
@@ -312,7 +313,7 @@ def unmonitor_series(series_id, headers):
     """Unmonitor all episodes in a series."""
     try:
         # Get all episodes for the series
-        episodes_response = requests.get(
+        episodes_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/episode?seriesId={series_id}",
             headers=headers
         )
@@ -327,7 +328,7 @@ def unmonitor_series(series_id, headers):
         all_episode_ids = [ep['id'] for ep in episodes]
 
         if all_episode_ids:
-            unmonitor_response = requests.put(
+            unmonitor_response = http_client.session.put(
                 f"{SONARR_URL}/api/v3/episode/monitor",
                 headers=headers,
                 json={"episodeIds": all_episode_ids, "monitored": False}
@@ -355,7 +356,7 @@ def unmonitor_season(series_id, season_number, headers):
     """Unmonitor all episodes in a specific season."""
     try:
         # Get episodes for the specific season
-        episodes_response = requests.get(
+        episodes_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/episode?seriesId={series_id}&seasonNumber={season_number}",
             headers=headers)
 
@@ -369,7 +370,7 @@ def unmonitor_season(series_id, season_number, headers):
         season_episode_ids = [ep['id'] for ep in episodes]
 
         if season_episode_ids:
-            unmonitor_response = requests.put(
+            unmonitor_response = http_client.session.put(
                 f"{SONARR_URL}/api/v3/episode/monitor",
                 headers=headers,
                 json={"episodeIds": season_episode_ids, "monitored": False}
@@ -397,7 +398,7 @@ def unmonitor_season(series_id, season_number, headers):
 def get_episode_info(episode_id, headers):
     """Get episode information from Sonarr API"""
     try:
-        response = requests.get(
+        response = http_client.session.get(
             f"{SONARR_URL}/api/v3/episode/{episode_id}",
             headers=headers)
         if response.ok:
@@ -411,7 +412,7 @@ def get_episode_info(episode_id, headers):
 def get_series_title(series_id, headers):
     """Get series title from Sonarr API"""
     try:
-        response = requests.get(
+        response = http_client.session.get(
             f"{SONARR_URL}/api/v3/series/{series_id}",
             headers=headers)
         if response.ok:
@@ -431,7 +432,7 @@ def cancel_download(queue_id, headers):
             "removeFromClient": True,
             "removeFromDownloadClient": True
         }
-        response = requests.delete(
+        response = http_client.session.delete(
             f"{SONARR_URL}/api/v3/queue/bulk",
             headers=headers,
             json=payload)
@@ -440,7 +441,7 @@ def cancel_download(queue_id, headers):
         if not response.ok:
             logger.warning(
                 f"Bulk removal failed for queue item {queue_id}. Trying alternative method.")
-            response = requests.delete(
+            response = http_client.session.delete(
                 f"{SONARR_URL}/api/v3/queue/{queue_id}",
                 headers=headers,
                 params={
@@ -469,7 +470,7 @@ def monitor_specific_episodes(
     :return: True if successful, False otherwise
     """
     try:
-        episodes_response = requests.get(
+        episodes_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/episode?seriesId={series_id}",
             headers=headers
         )
@@ -493,7 +494,7 @@ def monitor_specific_episodes(
             return False
 
         monitor_episode_ids = [ep['id'] for ep in target_episodes]
-        monitor_response = requests.put(
+        monitor_response = http_client.session.put(
             f"{SONARR_URL}/api/v3/episode/monitor",
             headers=headers,
             json={"episodeIds": monitor_episode_ids, "monitored": True}
@@ -537,7 +538,7 @@ def search_episodes(series_id, episode_ids, headers):
             "episodeIds": episode_ids
         }
 
-        search_response = requests.post(
+        search_response = http_client.session.post(
             f"{SONARR_URL}/api/v3/command",
             headers=headers,
             json=search_payload
@@ -568,7 +569,7 @@ def get_series_episodes(series_id, season_number, headers):
     :return: List of episodes or empty list on failure
     """
     try:
-        episodes_response = requests.get(
+        episodes_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/episode?seriesId={series_id}&seasonNumber={season_number}",
             headers=headers)
 
@@ -619,7 +620,7 @@ def delete_overseerr_request(request_id):
         logger.info(f"Attempting to delete Jellyseerr request {request_id}")
         logger.debug(f"Overseerr headers: {headers}")
 
-        delete_response = requests.delete(
+        delete_response = http_client.session.delete(
             f"{overseerr_url}/api/v1/request/{request_id}",
             headers=headers
         )
@@ -667,7 +668,7 @@ def process_episode_selection(series_id, episode_numbers):
         headers = get_sonarr_headers()
 
         # Get series info
-        series_response = requests.get(
+        series_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/series/{series_id}",
             headers=headers
         )
@@ -702,7 +703,7 @@ def process_episode_selection(series_id, episode_numbers):
 
         # Final fallback - get the latest season from Sonarr
         if season_number is None:
-            seasons_response = requests.get(
+            seasons_response = http_client.session.get(
                 f"{SONARR_URL}/api/v3/series/{series_id}",
                 headers=headers
             )
@@ -820,7 +821,7 @@ def process_episode_selection_with_season(
             f"Processing episode selection for series {series_id}, season {season_number}, episodes {episode_numbers}")
 
         # Get series info
-        series_response = requests.get(
+        series_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/series/{series_id}",
             headers=headers
         )
@@ -881,7 +882,7 @@ def process_episode_selection_with_season(
             f"Monitoring episodes: {valid_episode_numbers} (IDs: {episode_ids_to_monitor})")
 
         # Monitor selected episodes
-        monitor_response = requests.put(
+        monitor_response = http_client.session.put(
             f"{SONARR_URL}/api/v3/episode/monitor",
             headers=headers,
             json={"episodeIds": episode_ids_to_monitor, "monitored": True}
@@ -904,7 +905,7 @@ def process_episode_selection_with_season(
             "episodeIds": episode_ids_to_monitor
         }
 
-        search_response = requests.post(
+        search_response = http_client.session.post(
             f"{SONARR_URL}/api/v3/command",
             headers=headers,
             json=search_payload
@@ -940,7 +941,7 @@ def check_and_cancel_unmonitored_downloads():
 
     try:
         # Retrieve current queue
-        queue_response = requests.get(
+        queue_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/queue", headers=headers)
 
         if not queue_response.ok:
@@ -960,7 +961,7 @@ def check_and_cancel_unmonitored_downloads():
         cancelled_count = 0
 
         # Fetch all series once and build a lookup cache to avoid N+1 API calls
-        all_series_response = requests.get(
+        all_series_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/series", headers=headers)
         if not all_series_response.ok:
             logger.error(
@@ -1145,7 +1146,7 @@ def process_series(tvdb_id, season_number, request_id=None):
     for attempt in range(12):  # Max 12 attempts
         try:
             logger.info(f"Checking for series (attempt {attempt + 1}/12)")
-            response = requests.get(
+            response = http_client.session.get(
                 f"{SONARR_URL}/api/v3/series",
                 headers=headers)
 

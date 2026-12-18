@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 import threading
 from threading import Lock
 from logging.handlers import RotatingFileHandler
-import requests
+import http_client
 import episeerr_utils
 from episeerr_utils import EPISEERR_DEFAULT_TAG_ID, EPISEERR_SELECT_TAG_ID
 
@@ -112,7 +112,7 @@ def get_tmdb_endpoint(endpoint, params=None):
             # Otherwise use as API key in params (v3)
             params['api_key'] = auth_token
 
-        response = requests.get(base_url, params=params, headers=headers)
+        response = http_client.session.get(base_url, params=params, headers=headers)
 
         if response.status_code == 200:
             return response.json()
@@ -181,7 +181,7 @@ def get_sonarr_stats():
 
         # Get queue statistics
         try:
-            response = requests.get(
+            response = http_client.session.get(
                 f"{sonarr_url}/api/v3/queue",
                 headers=headers,
                 timeout=5)
@@ -204,7 +204,7 @@ def get_sonarr_stats():
 
         # Get missing episodes count
         try:
-            response = requests.get(
+            response = http_client.session.get(
                 f"{sonarr_url}/api/v3/wanted/missing",
                 headers=headers,
                 timeout=5)
@@ -221,7 +221,7 @@ def get_sonarr_stats():
             from datetime import datetime, timezone
             today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
 
-            response = requests.get(
+            response = http_client.session.get(
                 f"{sonarr_url}/api/v3/history",
                 headers=headers,
                 params={
@@ -474,7 +474,7 @@ def get_sonarr_series():
         sonarr_url = sonarr_preferences['SONARR_URL']
 
         # Get all series
-        response = requests.get(f"{sonarr_url}/api/v3/series", headers=headers)
+        response = http_client.session.get(f"{sonarr_url}/api/v3/series", headers=headers)
         if not response.ok:
             app.logger.error(
                 f"Failed to fetch series from Sonarr: {
@@ -484,7 +484,7 @@ def get_sonarr_series():
         all_series = response.json()
 
         # Get all tags to find 'watched' tag ID
-        tags_response = requests.get(
+        tags_response = http_client.session.get(
             f"{sonarr_url}/api/v3/tag", headers=headers)
         if tags_response.ok:
             tags = tags_response.json()
@@ -1868,7 +1868,7 @@ def select_episodes(tmdb_id):
                 f"Looking up series_id in Sonarr for TVDB ID: {tvdb_id}")
             headers = {'X-Api-Key': SONARR_API_KEY}
             try:
-                response = requests.get(
+                response = http_client.session.get(
                     f"{SONARR_URL}/api/v3/series", headers=headers)
                 if response.ok:
                     all_series = response.json()
@@ -2217,7 +2217,7 @@ def process_sonarr_webhook():
         # monitoring after adding
         sonarr_monitored_seasons = []
         try:
-            series_response = requests.get(
+            series_response = http_client.session.get(
                 f"{SONARR_URL}/api/v3/series/{series_id}", headers=headers)
             if series_response.ok:
                 series_data = series_response.json()
@@ -2240,7 +2240,7 @@ def process_sonarr_webhook():
                     str(e)}")
 
         # Get all tags from Sonarr to map IDs to labels
-        tags_response = requests.get(
+        tags_response = http_client.session.get(
             f"{SONARR_URL}/api/v3/tag", headers=headers)
         if not tags_response.ok:
             app.logger.error(
@@ -2385,7 +2385,7 @@ def process_sonarr_webhook():
             update_payload = series.copy()
             update_payload['tags'] = updated_tags
 
-            update_response = requests.put(
+            update_response = http_client.session.put(
                 f"{SONARR_URL}/api/v3/series",
                 headers=headers,
                 json=update_payload)
@@ -2478,7 +2478,7 @@ def process_sonarr_webhook():
                     f"Executing default rule with get_type '{get_type}', get_count '{get_count}' for {series_title}")
 
                 # Get all episodes for the series
-                episodes_response = requests.get(
+                episodes_response = http_client.session.get(
                     f"{SONARR_URL}/api/v3/episode?seriesId={series_id}",
                     headers=headers
                 )
@@ -2592,7 +2592,7 @@ def process_sonarr_webhook():
 
                         if episodes_to_monitor:
                             # Monitor the selected episodes
-                            monitor_response = requests.put(
+                            monitor_response = http_client.session.put(
                                 f"{SONARR_URL}/api/v3/episode/monitor",
                                 headers=headers,
                                 json={
@@ -2607,7 +2607,7 @@ def process_sonarr_webhook():
                                 # Search for episodes if action_option is
                                 # 'search'
                                 if action_option == 'search':
-                                    search_response = requests.post(
+                                    search_response = http_client.session.post(
                                         f"{SONARR_URL}/api/v3/command",
                                         headers=headers,
                                         json={
