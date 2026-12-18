@@ -10,6 +10,9 @@ from dotenv import load_dotenv
 from datetime import datetime, timezone
 import threading
 import subprocess
+import uuid
+import sys
+import argparse
 
 
 # Add these imports at the top if missing
@@ -398,13 +401,39 @@ def get_activity_date_with_hierarchy(
     return None
 
 
-def get_server_activity():
-    """Read current viewing details from server webhook stored data."""
-    try:
-        filepath = '/app/temp/data_from_server.json'
-        if not os.path.exists(filepath):
-            filepath = '/app/temp/data_from_tautulli.json'
+TEMP_DIR = os.getenv('SERIESFLOW_TEMP_DIR', os.path.join(os.getcwd(), 'temp'))
 
+
+def write_webhook_payload(payload):
+    """Write a webhook payload to a unique file in TEMP_DIR and return its path."""
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    path = os.path.join(TEMP_DIR, f"webhook-{uuid.uuid4()}.json")
+    with open(path, 'w') as f:
+        json.dump(payload, f)
+    return path
+
+
+def run_webhook_processor(payload):
+    """Run media_processor.py in webhook mode for one event.
+
+    Raises subprocess.TimeoutExpired on timeout. Returns the CompletedProcess.
+    """
+    path = write_webhook_payload(payload)
+    try:
+        return subprocess.run(
+            ["python3", os.path.join(os.getcwd(), "media_processor.py"),
+             "--webhook", path],
+            capture_output=True, text=True, timeout=300)
+    finally:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def get_server_activity(filepath):
+    """Read current viewing details from a webhook payload file."""
+    try:
         with open(filepath, 'r') as file:
             data = json.load(file)
 
@@ -2423,18 +2452,7 @@ def process_jellyfin_episode(episode_info):
             "server_ep_num": str(episode_number)
         }
 
-        # Write to temp file (existing pattern)
-        temp_dir = os.path.join(os.getcwd(), 'temp')
-        os.makedirs(temp_dir, exist_ok=True)
-        with open(os.path.join(temp_dir, 'data_from_server.json'), 'w') as f:
-            json.dump(jellyfin_data, f)
-
-        # Process using existing subprocess call
-        result = subprocess.run(
-            ["python3", os.path.join(os.getcwd(), "media_processor.py")],
-            capture_output=True,
-            text=True
-        )
+        result = run_webhook_processor(jellyfin_data)
 
         if result.stderr:
             logger.error(f"Errors from media_processor.py: {result.stderr}")
@@ -2793,18 +2811,7 @@ def process_jellyfin_episode_active_polling(episode_info):
             "server_ep_num": str(episode_number)
         }
 
-        # Write to temp file (existing pattern)
-        temp_dir = os.path.join(os.getcwd(), 'temp')
-        os.makedirs(temp_dir, exist_ok=True)
-        with open(os.path.join(temp_dir, 'data_from_server.json'), 'w') as f:
-            json.dump(jellyfin_data, f)
-
-        # Process using existing subprocess call
-        result = subprocess.run(
-            ["python3", os.path.join(os.getcwd(), "media_processor.py")],
-            capture_output=True,
-            text=True
-        )
+        result = run_webhook_processor(jellyfin_data)
 
         if result.stderr:
             logger.error(f"Errors from media_processor.py: {result.stderr}")
@@ -2962,27 +2969,24 @@ def get_jellyfin_active_polling_status():
     }
 
 
-def main():
-    """Main entry point - FIXED webhook vs cleanup logic"""
-    # Check if this is a webhook call (has recent webhook data)
-    series_name, season_number, episode_number, thetvdb_id, themoviedb_id = get_server_activity()
+def main(argv=None):
+    """Entry point. No args: cleanup mode. --webhook <path>: webhook mode only."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--webhook', metavar='PATH')
+    args = parser.parse_args(argv)
 
-    # ONLY process as webhook if this was called BY a webhook (not manual cleanup)
-    # Add a flag or check timestamp to distinguish
-    webhook_file = '/app/temp/data_from_server.json'
+    if not args.webhook:
+        run_unified_cleanup()
+        return 0
 
+    path = args.webhook
     try:
-        # Check if webhook file is recent (within last few minutes)
-        if os.path.exists(webhook_file):
-            file_age = time.time() - os.path.getmtime(webhook_file)
-            is_recent_webhook = file_age < 300  # 5 minutes
-        else:
-            is_recent_webhook = False
-    except BaseException:
-        is_recent_webhook = False
+        series_name, season_number, episode_number, thetvdb_id, themoviedb_id = \
+            get_server_activity(path)
+        if not series_name:
+            logger.error(f"Invalid or missing webhook payload: {path}")
+            return 1
 
-    if series_name and is_recent_webhook:
-        # Webhook mode - process the episode that was just watched
         series_id = get_series_id(series_name, thetvdb_id, themoviedb_id)
         if series_id:
             config = load_config()
@@ -2997,10 +3001,16 @@ def main():
                     series_id, season_number, episode_number, rule)
             else:
                 update_activity_date(series_id, season_number, episode_number)
-    else:
-        # Cleanup mode - run unified cleanup (manual or scheduled)
-        run_unified_cleanup()
+        return 0
+    except Exception as e:
+        logger.error(f"Webhook processing failed: {str(e)}")
+        return 1
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

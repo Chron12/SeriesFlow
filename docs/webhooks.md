@@ -47,7 +47,7 @@ Webhooks enable viewing-based automation - Episeerr responds when you watch epis
 3. **Configure the webhook:**
    - **Webhook URL:** `http://your-episeerr-ip:5002/webhook`
    - **Trigger:** Episode Watched
-   - **JSON Data:** Use exactly this template:
+   - **JSON Data:** Use exactly this template (Content-Type is not strict: JSON sent as `text/plain` or form data is accepted):
 
 ```json
 {
@@ -110,7 +110,7 @@ Webhooks enable viewing-based automation - Episeerr responds when you watch epis
    - **URL:** `http://your-episeerr-ip:5002/sonarr-webhook`
    - **Method:** POST
    - **Username/Password:** Leave empty
-   - **Triggers:** Enable only "On Series Add"
+   - **Triggers:** Enable only "On Series Add" (other event types are ignored; the "Test" button returns `test ok`)
 
 3. **Test by adding a series** with `episeerr_default` or `episeerr_select` tag
 

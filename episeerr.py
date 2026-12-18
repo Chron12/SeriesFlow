@@ -2193,7 +2193,18 @@ def process_sonarr_webhook():
     app.logger.info("Received Sonarr webhook")
 
     try:
-        json_data = request.json
+        json_data = get_webhook_payload()
+        if not json_data:
+            app.logger.warning("Sonarr webhook received with empty payload")
+            return jsonify(
+                {"status": "error", "message": "No data received"}), 400
+
+        event_type = json_data.get('eventType')
+        if event_type == 'Test':
+            return jsonify({"status": "ok", "message": "test ok"}), 200
+        if event_type != 'SeriesAdd':
+            app.logger.info(f"Ignoring Sonarr event type: {event_type}")
+            return jsonify({"status": "ok", "message": "ignored"}), 200
 
         # Get important data from the webhook
         series = json_data.get('series', {})
@@ -2703,7 +2714,11 @@ def process_seerr_webhook():
     """Handle incoming Jellyseerr webhooks."""
     try:
         app.logger.info("=== JELLYSEERR WEBHOOK RECEIVED ===")
-        json_data = request.json
+        json_data = get_webhook_payload()
+        if not json_data:
+            app.logger.warning("Jellyseerr webhook received with empty payload")
+            return jsonify(
+                {"status": "error", "message": "No data received"}), 400
 
         # Log the full webhook data for debugging
         app.logger.info(
@@ -2802,57 +2817,53 @@ def process_seerr_webhook():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
+def get_webhook_payload():
+    """Parse JSON regardless of Content-Type, falling back to form data."""
+    data = request.get_json(force=True, silent=True)
+    if not data or not isinstance(data, dict):
+        data = request.form.to_dict()
+    return data
+
+
 @app.route('/webhook', methods=['POST'])
 def handle_server_webhook():
     """Handle Tautulli webhook."""
     app.logger.info("Received webhook from Tautulli")
-    data = request.json
-    if data:
-        try:
-            temp_dir = os.path.join(os.getcwd(), 'temp')
-            os.makedirs(temp_dir, exist_ok=True)
-            plex_data = {
-                "server_title": data.get('plex_title') or data.get('server_title'),
-                "server_season_num": data.get('plex_season_num') or data.get('server_season_num'),
-                "server_ep_num": data.get('plex_ep_num') or data.get('server_ep_num'),
-                "thetvdb_id": data.get('thetvdb_id'),
-                "themoviedb_id": data.get('themoviedb_id')}
-            with open(os.path.join(temp_dir, 'data_from_server.json'), 'w') as f:
-                json.dump(plex_data, f)
-            result = subprocess.run(["python3", os.path.join(
-                os.getcwd(), "media_processor.py")], capture_output=True, text=True)
-
-            # FIXED: Check return code instead of just stderr
-            if result.returncode != 0:
-                app.logger.error(
-                    f"media_processor.py failed with return code {
-                        result.returncode}")
-                if result.stderr:
-                    app.logger.error(f"Error output: {result.stderr}")
-            else:
-                # Success - log as info instead of error
-                if result.stderr:
-                    app.logger.info(
-                        f"media_processor.py output: {
-                            result.stderr}")
-
-            app.logger.info(
-                "Webhook processing completed - activity tracked, next content processed")
-            return jsonify({'status': 'success'}), 200
-        except Exception as e:
-            app.logger.error(f"Failed to process Tautulli webhook: {str(e)}")
-            return jsonify({'status': 'error', 'message': str(e)}), 500
-    return jsonify({'status': 'error', 'message': 'No data received'}), 400
-
-# Replace your webhook handler with this version that uses SessionStart
+    data = get_webhook_payload()
+    if not data:
+        app.logger.warning("Tautulli webhook received with empty payload")
+        return jsonify({'status': 'error', 'message': 'No data received'}), 400
+    try:
+        from media_processor import run_webhook_processor
+        plex_data = {
+            "server_title": data.get('plex_title') or data.get('server_title'),
+            "server_season_num": data.get('plex_season_num') or data.get('server_season_num'),
+            "server_ep_num": data.get('plex_ep_num') or data.get('server_ep_num'),
+            "thetvdb_id": data.get('thetvdb_id'),
+            "themoviedb_id": data.get('themoviedb_id')}
+        result = run_webhook_processor(plex_data)
+        if result.returncode != 0:
+            app.logger.error(
+                f"media_processor.py failed with return code {result.returncode}: {result.stderr}")
+            return jsonify({'status': 'error', 'message': 'Processing failed'}), 500
+        app.logger.info(
+            "Webhook processing completed - activity tracked, next content processed")
+        return jsonify({'status': 'success'}), 200
+    except subprocess.TimeoutExpired:
+        app.logger.error("media_processor.py timed out processing Tautulli webhook")
+        return jsonify({'status': 'error', 'message': 'Processing timed out'}), 500
+    except Exception as e:
+        app.logger.error(f"Failed to process Tautulli webhook: {str(e)}")
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
 @app.route('/jellyfin-webhook', methods=['POST'])
 def handle_jellyfin_webhook():
     """Handle Jellyfin webhook - Using SessionStart + PlaybackStop."""
     app.logger.info("Received webhook from Jellyfin")
-    data = request.json
+    data = get_webhook_payload()
     if not data:
+        app.logger.warning("Jellyfin webhook received with empty payload")
         return jsonify({'status': 'error', 'message': 'No data received'}), 400
 
     try:
